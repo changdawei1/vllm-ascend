@@ -1283,6 +1283,7 @@ class DeepseekV4XliteModel(DeepseekV3XliteModel):
         cached_lens: torch.Tensor,
         query_lens: torch.Tensor,
         num_reqs: int,
+        block_table_cpu: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Compute the per-block slot mapping of a compressed cache (compress_kv or indexer_k)
         from that cache's block table.
@@ -1296,8 +1297,25 @@ class DeepseekV4XliteModel(DeepseekV3XliteModel):
         ``torch.arange`` / indexing, the per-request boundaries are computed in one shot and
         the physical slots for every request's blocks are gathered from ``bt_cpu`` in a single
         batched indexing op, then one H2D. Inputs are CPU tensors so no NPU sync is involved.
+
+        ``block_table_cpu`` is a caller-vetted CPU mirror of ``block_table``
+        (same shape/dtype/rows, sourced from the runner's committed CpuGpuBuffer):
+        when present it replaces the D2H copy below, which would block the host
+        until the previous forward's device work drains.
         """
-        bt_cpu = torch.as_tensor(block_table, device="cpu", dtype=torch.int32)
+        if (
+            block_table_cpu is not None
+            and torch.is_tensor(block_table_cpu)
+            and block_table_cpu.shape == block_table.shape
+            and block_table_cpu.dtype == torch.int32
+        ):
+            bt_cpu = (
+                block_table_cpu
+                if block_table_cpu.is_contiguous()
+                else block_table_cpu.contiguous()
+            )
+        else:
+            bt_cpu = torch.as_tensor(block_table, device="cpu", dtype=torch.int32)
         # bt_cpu may be a single view shared across ratio>0 layers; ensure 2-D [num_reqs, cols].
         if bt_cpu.ndim == 1:
             bt_cpu = bt_cpu.unsqueeze(0)
@@ -1350,9 +1368,14 @@ class DeepseekV41XliteModel(DeepseekV4XliteModel):
         weights); ``ForwardLayersMhcEngram`` does the collapse in C++.
     """
 
-    from vllm_ascend.attention.dsa_v1 import AscendDSAMetadata  # noqa: F811 — V4.1 reuses DSA metadata
+    from vllm_ascend.attention.dsa_v1 import AscendDSAMetadata
+    from vllm_ascend.attention.dsa_v41 import AscendDSAV41Metadata
 
-    _attn_metadata_type = AscendDSAMetadata  # type: ignore[assignment]
+    # V4.1's AscendDSAV41MetadataBuilder emits AscendDSAV41Metadata (not the V4
+    # AscendDSAMetadata the base class declares), so accept both — the builder
+    # has historically lacked a ``metadata_cls`` attribute and the runner's
+    # backend-compatibility check fell back to the builder object and false-fired.
+    _attn_metadata_type = (AscendDSAMetadata, AscendDSAV41Metadata)  # type: ignore[assignment]
     _supported_architectures = ["DeepseekV41ForCausalLM"]
     _uses_v2: bool = True
     _flatten_kv_cache_contiguous_check: bool = False
@@ -1785,8 +1808,24 @@ class DeepseekV41XliteModel(DeepseekV4XliteModel):
         # ``.req_metadata`` (seq_lens/query_start_loc/block_table are direct attributes, and there
         # is no req_metadata sub-object). Read them straight off swa_meta.
         num_actual_tokens = int(swa_meta.num_actual_tokens)
-        seq_lens = torch.as_tensor(swa_meta.seq_lens, device="cpu")
-        qsl = torch.as_tensor(swa_meta.query_start_loc, device="cpu")
+        # Host reads prefer CPU mirrors over device readbacks: torch.as_tensor(...,
+        # device="cpu") enqueues a stream-ordered D2H copy that blocks the host until
+        # the previous forward's device work drains (~3-4ms sync per decode step).
+        # ``query_start_loc_cpu`` is a pre-existing metadata field the builder keeps
+        # consistent with the device qsl (paths that swap qsl — e.g. decoder replay —
+        # swap its twin too); auxiliary sites that never populate it fall back to the
+        # D2H copy. ``seq_lens`` has no consumer below (V4.1 derives cached_lens from
+        # positions, not seq_lens), so its D2H read is dropped.
+        dev_qsl = swa_meta.query_start_loc
+        qsl_cpu = getattr(swa_meta, "query_start_loc_cpu", None)
+        if (
+            torch.is_tensor(dev_qsl)
+            and qsl_cpu is not None
+            and qsl_cpu.numel() >= dev_qsl.numel()
+        ):
+            qsl = qsl_cpu[: dev_qsl.numel()]
+        else:
+            qsl = torch.as_tensor(dev_qsl, device="cpu")
         num_reqs = max(1, qsl.shape[0] - 1)
         query_lens = torch.diff(qsl)[:num_reqs]
         # positions are vllm's absolute (prefix-aware) token positions: common.positions =
@@ -1806,7 +1845,32 @@ class DeepseekV41XliteModel(DeepseekV4XliteModel):
         # positions to the kernels (never rebases them like native's SWA replay does), so the cl
         # must be absolute too. V4 has no bounded replay, so its seq_lens is already cumulative
         # and the parent's `seq_lens - query_lens` formula coincides with this; V4.1 diverges.
-        positions_flat_cpu = positions.reshape(-1)[:num_actual_tokens].to("cpu", dtype=torch.int64)
+        # CPU twin of ``positions``: on use_compress steps (V4.1, incl. dummy
+        # keepalives) the runner keeps a pinned host buffer filled with the same
+        # num_computed_tokens[req] + query_pos formula as the device buffer.
+        # Admissible only when the forward's ``positions`` IS that runner buffer
+        # (data_ptr identity); auxiliary paths feed rebased/replayed positions
+        # tensors whose host twin this is not, and they keep the D2H readback.
+        runner = getattr(self, "npu_runner", None)
+        positions_cpu = None
+        _runner_positions = getattr(runner, "positions", None) if runner is not None else None
+        if (
+            runner is not None
+            and getattr(runner, "use_compress", False)
+            and torch.is_tensor(positions)
+            and positions.numel() > 0
+            and _runner_positions is not None
+            and positions.data_ptr() == _runner_positions.data_ptr()
+        ):
+            _pos_buf = getattr(runner, "_dsa_positions_cpu_buf", None)
+            if _pos_buf is not None and _pos_buf.numel() >= num_actual_tokens:
+                positions_cpu = _pos_buf
+        if positions_cpu is not None:
+            positions_flat_cpu = positions_cpu.reshape(-1)[:num_actual_tokens]
+            if positions_flat_cpu.dtype != torch.int64:
+                positions_flat_cpu = positions_flat_cpu.to(torch.int64)
+        else:
+            positions_flat_cpu = positions.reshape(-1)[:num_actual_tokens].to("cpu", dtype=torch.int64)
         # first-pos index per request = query_start_loc[b]; clamp guards padding tail tokens
         # beyond num_actual_tokens (qsl may carry a +1 sentinel for the [num_reqs+1] shape).
         _first_pos_idx = qsl[:num_reqs].clamp(max=num_actual_tokens - 1).to(torch.int64)
@@ -1825,11 +1889,44 @@ class DeepseekV41XliteModel(DeepseekV4XliteModel):
         meta.lens_cpu = query_lens.tolist()
         meta.cached_lens_cpu = cached_lens.tolist()
 
-        positions_flat = positions_flat_cpu
-        meta.positions = positions_flat.to(self.device, dtype=torch.int64)
+        # Device positions for the kernels come straight from the forward input: the
+        # runner commits ``positions`` on device, and every other kernel consumer
+        # (rope, slot mapping) already reads that storage in place. The previous
+        # D2H-then-H2D round-trip through positions_flat_cpu existed only to feed
+        # the host-side cached_lens gather above.
+        meta.positions = positions.reshape(-1)[:num_actual_tokens].to(torch.int64)
         positions_i32 = meta.positions.to(torch.int32)
         sm_fallback = torch.zeros(num_actual_tokens, dtype=torch.int32, device=self.device)
         _swa_bs_default = self._cxa_block_sizes[4]
+
+        # CPU twin source for the block tables: the runner's group-0
+        # CpuGpuBuffer holds the same rows on host that commit_block_table
+        # copies to device each step. A metadata table may use it in place of
+        # a blocking D2H read only when (a) the table IS that buffer
+        # (data_ptr identity — DCP and decoder-replay swap in rebuilt /
+        # per-group tables) and (b) the table carries no padded request rows:
+        # the runner zero-fills padding rows on the device only, so host rows
+        # beyond the committed request count are stale. Both checks must
+        # hold; otherwise keep reading through the D2H path.
+        bt_cpu_src: tuple[torch.Tensor, int, int] | None = None
+        if runner is not None:
+            try:
+                _bt_buf = runner.input_batch.block_table[0]
+                bt_cpu_src = (
+                    _bt_buf.get_cpu_tensor(),
+                    _bt_buf.get_device_tensor().data_ptr(),
+                    int(runner.input_batch.num_reqs),
+                )
+            except (AttributeError, IndexError, TypeError, ValueError):
+                bt_cpu_src = None
+
+        def _bt_cpu_twin(bt: torch.Tensor) -> torch.Tensor | None:
+            if bt_cpu_src is None or not torch.is_tensor(bt) or bt.numel() == 0 or bt.ndim != 2:
+                return None
+            cpu_bt, dev_ptr, committed_reqs = bt_cpu_src
+            if bt.data_ptr() != dev_ptr or bt.shape[0] > committed_reqs:
+                return None
+            return cpu_bt[: bt.shape[0]]
 
         _swa_sm_cache: dict = {}
 
@@ -1894,6 +1991,7 @@ class DeepseekV41XliteModel(DeepseekV4XliteModel):
                             bt_row[-1], compress_ratios[i],
                             self._cxa_block_sizes[2] // max(1, compress_ratios[i]),
                             cached_lens, query_lens, num_reqs,
+                            block_table_cpu=_bt_cpu_twin(bt_row[-1]),
                         )
                     )
                 elif pn == "swa":
@@ -1910,6 +2008,7 @@ class DeepseekV41XliteModel(DeepseekV4XliteModel):
                             bt_row[-1], compress_ratios[i],
                             self._cxa_block_sizes[1] // max(1, compress_ratios[i]),
                             cached_lens, query_lens, num_reqs,
+                            block_table_cpu=_bt_cpu_twin(bt_row[-1]),
                         )
                         if roles[i].is_index_source
                         else _empty

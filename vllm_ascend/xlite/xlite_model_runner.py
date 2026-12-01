@@ -181,7 +181,16 @@ class XliteModelRunnerV2(XliteModelRunnerMixin, NPUModelRunnerV2):  # type: igno
 
         # check attention metadata backend compatibility
         ascend_metadata_builder = self.attn_groups[0][-1].get_metadata_builder(0)
-        ascend_metadata_cls = getattr(ascend_metadata_builder, "metadata_cls", ascend_metadata_builder)
+        # Builders that declare ``metadata_cls`` (e.g. V4's AscendDSAMetadataBuilder)
+        # announce it directly; V4.1's AscendDSAV41MetadataBuilder does not, so infer
+        # the metadata type from its Generic base AttentionMetadataBuilder[M] instead
+        # of falling back to the builder object (which would false-fire below).
+        ascend_metadata_cls = getattr(ascend_metadata_builder, "metadata_cls", None)
+        if ascend_metadata_cls is None:
+            for base in getattr(type(ascend_metadata_builder), "__orig_bases__", ()):
+                if getattr(base, "__args__", None):
+                    ascend_metadata_cls = base.__args__[0]
+                    break
         xlite_expects = self.runner_model.adapter_xlite_model._attn_metadata_type
         if ascend_metadata_cls != xlite_expects and (
             not isinstance(xlite_expects, tuple) or ascend_metadata_cls not in xlite_expects
