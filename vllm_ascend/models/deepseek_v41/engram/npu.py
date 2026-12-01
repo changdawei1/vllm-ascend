@@ -11,6 +11,8 @@ copy nor a host-side gather.
 
 import ctypes
 import mmap
+import os
+import secrets
 from functools import cache
 from multiprocessing import shared_memory
 from typing import cast
@@ -35,6 +37,37 @@ def _madvise_hugepage(shm: shared_memory.SharedMemory, size: int) -> None:
         cast(mmap.mmap, shm.buf.obj).madvise(mmap.MADV_HUGEPAGE, 0, size)
     except (AttributeError, OSError) as exc:
         logger.warning("madvise(MADV_HUGEPAGE) failed for shared Engram: %s", exc)
+
+
+def _madvise_hugepage_mmap(m: mmap.mmap, size: int) -> None:
+    """Ask the kernel to back a file-backed shared Engram mapping with THPs."""
+    try:
+        m.madvise(mmap.MADV_HUGEPAGE, 0, size)
+    except (AttributeError, OSError) as exc:
+        logger.warning("madvise(MADV_HUGEPAGE) failed for shared Engram: %s", exc)
+
+
+def _open_shared_file(directory: str, size: int) -> tuple[int, str]:
+    """Create a backing file of ``size`` bytes for a MAP_SHARED Engram table.
+
+    The file is placed under ``directory`` (an uncapped tmpfs by default) rather
+    than ``/dev/shm`` because the latter is frequently mounted with a ``size=``
+    cap below an Engram table, which faults or is rejected by CANN at host
+    registration (rc=107017). A regular file on a large tmpfs registers cleanly
+    and is shareable across DP peer processes by path.
+    """
+    os.makedirs(directory, exist_ok=True)
+    name = f"engram_shared_{secrets.token_hex(8)}"
+    path = os.path.join(directory, name)
+    flags = os.O_CREAT | os.O_EXCL | os.O_RDWR
+    fd = os.open(path, flags, 0o600)
+    try:
+        os.ftruncate(fd, size)
+    except OSError:
+        os.close(fd)
+        os.unlink(path)
+        raise
+    return fd, path
 
 
 def engram_cpu_offload(vllm_config) -> bool:
@@ -282,48 +315,71 @@ class SharedUvaBuffer:
         self.shm = None
         self.tensor = None
         self.ptrs = None
+        self.buffer = None
+        self.mmap = None
+        self.fileobj = None
+        self.path = None
         self.pointer = ctypes.c_void_p()
+
+        # Backing store: a regular file on a tmpfs that ``aclrtHostRegisterV2``
+        # accepts, mapped MAP_SHARED so every DP peer sees the same pages.
+        # ``multiprocessing.shared_memory.SharedMemory`` opens POSIX shm under
+        # ``/dev/shm``, which on many Ascend containers is mounted with a
+        # ``size=`` cap smaller than an Engram table (observed: /dev/shm
+        # capped at 10.24 GiB while V4.1-Flash's shared table needs 11.44 GiB).
+        # The over-large ftruncate then faults SIGBUS / CANN rejects the
+        # mapping with rc=107017 (ACL_ERROR_RT_INVALID_HANDLE). A memfd or a
+        # file on an uncapped tmpfs (/tmp here has ~1 TiB) registers cleanly at
+        # the same address and size -- verified on A3/CANN 9.2. The default dir
+        # is overridable via XLITE_ENGRAM_SHM_DIR for nodes whose /tmp is not
+        # tmpfs or large enough; /dev/shm is used only when it is capacious.
+        shm_dir = os.environ.get("XLITE_ENGRAM_SHM_DIR", "/tmp")
+        alignment = 64 * 1024
+        alloc_size = size + alignment - 1
 
         cpu_group = group.cpu_group
         leader = dist.get_global_rank(cpu_group, 0)
         payload: list[str | None] = [None]
         if group.rank_in_group == 0:
             try:
-                self.shm = shared_memory.SharedMemory(create=True, size=size)
-                payload = [self.shm.name]
+                fd, path = _open_shared_file(shm_dir, alloc_size)
+                os.close(fd)
+                payload = [path]
             except Exception as exc:  # noqa: BLE001 - reported to the group
-                if self.shm is not None:
-                    self.shm.unlink()
-                    self.shm.close()
                 payload = [f"ERROR: {type(exc).__name__}: {exc}"]
         dist.broadcast_object_list(payload, src=leader, group=cpu_group)
-        name = payload[0]
-        if name is None or name.startswith("ERROR:"):
-            raise RuntimeError(f"Engram shared backing creation failed: {name}")
+        path = payload[0]
+        if path is None or path.startswith("ERROR:"):
+            raise RuntimeError(f"Engram shared backing creation failed: {path}")
 
         error = None
         try:
-            if self.shm is None:
-                # Python 3.12 tracks attachments as owners. Match vLLM's
-                # SharedMemory attach path so only the creator unlinks it.
-                with patch("multiprocessing.resource_tracker.register", lambda *args, **kwargs: None):
-                    self.shm = shared_memory.SharedMemory(name=name)
-            assert self.shm.size >= size
-            address_of_mapping = ctypes.c_void_p(ctypes.addressof(ctypes.c_char.from_buffer(self.shm.buf)))
-            _madvise_hugepage(self.shm, size)
-            rc = self.lib.aclrtHostRegisterV2(address_of_mapping, size, DeviceOperator.host_register_flags())
+            # Every rank opens its own fd to the same path and maps it
+            # MAP_SHARED: the kernel then provides a single backing for all
+            # peers, the same semantics POSIX shm gave.
+            self.fileobj = open(path, "r+b")
+            self.mmap = mmap.mmap(
+                self.fileobj.fileno(), alloc_size, mmap.MAP_SHARED
+            )
+            base = ctypes.addressof(ctypes.c_char.from_buffer(self.mmap))
+            aligned = (base + alignment - 1) // alignment * alignment
+            aligned_pointer = ctypes.c_void_p(aligned)
+            self.path = path
+            _madvise_hugepage_mmap(self.mmap, alloc_size)
+            rc = self.lib.aclrtHostRegisterV2(aligned_pointer, size, DeviceOperator.host_register_flags())
             if rc:
                 raise RuntimeError(f"aclrtHostRegisterV2 failed: rc={rc} size={size}")
             # Registration succeeded: from here on the mapping owes exactly one
             # aclrtHostUnregister, and close() must keep the owner until it
             # returns success.  ``pointer`` is therefore set only
             # after the registration it has to undo exists.
-            self.pointer = address_of_mapping
+            self.pointer = aligned_pointer
             address = ctypes.c_void_p()
             rc = self.lib.aclrtHostGetDevicePointer(self.pointer, ctypes.byref(address), 0)
             if rc:
                 raise RuntimeError(f"aclrtHostGetDevicePointer failed: rc={rc}")
-            self.tensor = torch.frombuffer(self.shm.buf, dtype=dtype, count=rows * row_elements).reshape(shape)
+            self.buffer = (ctypes.c_char * size).from_address(aligned)
+            self.tensor = torch.frombuffer(self.buffer, dtype=dtype).reshape(shape)
             self.ptrs = torch.tensor(
                 [address.value + start * self.row_bytes for start in range(0, rows, CHUNK_ROWS)],
                 dtype=torch.int64,
@@ -349,15 +405,17 @@ class SharedUvaBuffer:
             self._unlink()
 
     def _unlink(self) -> None:
-        try:
-            shm = self.shm
-            if shm is not None:
-                shm.unlink()
-        except OSError as exc:
-            logger.warning("Engram shared backing unlink failed: %s", exc)
+        # The leader removes the backing file once every peer has mapped it;
+        # an open mmap keeps the inode alive until close(), as with POSIX shm.
+        if self.path is not None:
+            try:
+                os.unlink(self.path)
+            except OSError as exc:
+                logger.warning("Engram shared backing unlink failed: %s", exc)
+            self.path = None
 
     def close(self) -> None:
-        """Unregister and close the mapping; shared memory is never aclrtFreeHost.
+        """Unregister and close the mapping; the backing is never aclrtFreeHost.
 
         Safe to call more than once.  A failed unregister raises and keeps the
         pointer, the CPU views and the device address table, so the caller can
@@ -375,7 +433,14 @@ class SharedUvaBuffer:
                 raise RuntimeError(f"aclrtHostUnregister failed for shared Engram: rc={rc}")
         self.pointer = ctypes.c_void_p()
         self.tensor = None
+        self.buffer = None
         self.ptrs = None
+        if self.mmap is not None:
+            self.mmap.close()
+            self.mmap = None
+        if self.fileobj is not None:
+            self.fileobj.close()
+            self.fileobj = None
         if self.shm is not None:
             self.shm.close()
             self.shm = None

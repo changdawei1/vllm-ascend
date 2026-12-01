@@ -19,8 +19,9 @@
 from __future__ import annotations
 
 import math
+import os
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any, TypeAlias, cast
 
 import regex as re
@@ -44,6 +45,7 @@ from xlite._C import (
     ScoringFuncSigmoid,
     ScoringFuncSoftmax,
     ScoringFuncSqrtsoftplus,
+    V41LayerRole,
 )
 
 from vllm_ascend.ascend_config import get_ascend_config
@@ -162,6 +164,27 @@ class XliteModelBase(ABC):
     def __del__(self) -> None:
         self.npu_runner = None  # type: ignore[assignment]
         self.npu_runnable = None  # type: ignore[assignment]
+
+    def prepare_engram_inputs(
+        self, npu_runnable: nn.Module, input_ids: torch.Tensor, positions: torch.Tensor
+    ) -> tuple[list[torch.Tensor], torch.Tensor]:
+        """Prepare per-request engram lookup rows + token mask for the engram gate.
+
+        Non-engram adapters return an empty rows list (the wrapper skips the
+        :meth:`Runtime.set_engram_inputs` call). DeepSeek-V4.1 overrides this to drive the
+        runnable's ``prepare_engram`` and return one ``[T, ngram_cols]`` bf16 rows tensor per
+        engram layer plus the shared ``[T]`` int32 token mask.
+
+        Args:
+            npu_runnable (nn.Module): The native NPU runnable model (owns ``prepare_engram``).
+            input_ids (torch.Tensor): Token ids for this step, ``[num_actual_tokens]``.
+            positions (torch.Tensor): Position ids for this step, ``[num_actual_tokens]``.
+
+        Returns:
+            tuple[list[torch.Tensor], torch.Tensor]: ``(rows_vec, mask)`` — one rows tensor per
+            engram layer (empty list disables the gate) and the int32 token mask.
+        """
+        return [], torch.empty(0, dtype=torch.int32)
 
     @abstractmethod
     def extract_kv_cache(self, kv_caches: list[torch.Tensor], /) -> list[tuple[torch.Tensor, ...]]:
@@ -386,6 +409,22 @@ class StandardXliteModel(XliteModelBase):
             # decode-sized token budget: max_num_seqs * (1 + num_speculative_tokens) instead of max_num_batched_tokens
             n_spec_tokens = getattr(vllm_config.speculative_config, "num_speculative_tokens", 0)
             max_m = min(max_m, vllm_config.scheduler_config.max_num_seqs * (n_spec_tokens + 1))
+            # XLITE_ROUTE_MAX (hybrid-writer experiment): decode-only normally clamps the
+            # xlite token budget to the decode size, which routes every prefill chunk to
+            # native. Raising the budget here also routes sub-full prefill batches — the
+            # final chunk of each chunked-prefill wave; the scheduler packs non-final
+            # chunks to exactly max_num_batched_tokens — to xlite, while MNT-sized head
+            # chunks stay native. max_m is the DummyRun prefill pool ceiling as well as
+            # the routing gate, so the override must raise max_m itself, not just the
+            # routing comparison (a bigger gate over undersized pools = no-free-tensor).
+            if _route_max_env := os.environ.get("XLITE_ROUTE_MAX"):
+                max_m = max(max_m, int(_route_max_env))
+        # XLITE_POOL_MAX (pool-capacity control leg): raise ONLY the pool/DummyRun
+        # ceiling (xlite_config.max_m); the routing gate is restored to the decode-sized
+        # budget in the runner __init__. Isolates pool capacity from writer routing:
+        # XLITE_ROUTE_MAX changes both (writer + pools), this changes pools alone.
+        if _pool_max_env := os.environ.get("XLITE_POOL_MAX"):
+            max_m = max(max_m, int(_pool_max_env))
         xlite_config.max_m = (max_m + tp_size - 1) // tp_size * tp_size  # round up to nearest multiple of tp_size
         xlite_config.max_batch_size = vllm_config.scheduler_config.max_num_seqs
         xlite_config.max_seq_len = vllm_config.model_config.max_model_len
@@ -492,8 +531,17 @@ class StandardXliteModel(XliteModelBase):
             setattr(xlite_model, xlite_attr, get_layer_weights(layers, layer_attr, mask=mask))
 
         wt_kwargs: WeightGetterConfig = {"mask": mask, "post_processor": self._transform_deq_scale}
-        deq_scale = get_layer_weights(layers, f"{model_prefix}.deq_scale", **wt_kwargs)
-        if len(deq_scale) > 0:  # static quant
+        # A masked get_layer_weights pads missing attributes with the dummy
+        # placeholder, so a masked probe always returns a full-length list and
+        # its length cannot tell static from dynamic quant (every masked
+        # matmul would look static and bind garbage dummy scales). Probe module
+        # attributes directly instead: the static branch requires every
+        # quantized layer to expose ``.deq_scale``.
+        if any(
+            get_dotted_attr(layer, f"{model_prefix}.deq_scale", default=None) is not None
+            for layer in layers
+        ):  # static quant
+            deq_scale = get_layer_weights(layers, f"{model_prefix}.deq_scale", **wt_kwargs)
             setattr(xlite_model, f"{xlite_prefix}_deq_scale", deq_scale)
             set_xlite_attr(f"{xlite_prefix}_input_scale", f"{model_prefix}.aclnn_input_scale_reciprocal")
             set_xlite_attr(f"{xlite_prefix}_input_offset", f"{model_prefix}.aclnn_input_offset")
@@ -648,6 +696,21 @@ class DeepseekV32XliteModel(DeepseekV3XliteModel):
         xlite_config.index_head_dim = hf_config.index_head_dim
         xlite_config.index_n_heads = hf_config.index_n_heads
         xlite_config.index_topk = hf_config.index_topk
+        _cand_topk_blocks = int(getattr(hf_config, "candidate_topk_blocks", 0))
+        _cand_src = int(getattr(hf_config, "candidate_source_layer_id", -1))
+        xlite_config.candidate_topk_blocks = _cand_topk_blocks
+        xlite_config.candidate_block_size = int(getattr(hf_config, "candidate_block_size", 0))
+        # When the candidate pre-filter is disabled (topk_blocks == 0) the C++
+        # candidateMode derivation gates on topk>0 (model.cpp:1890), so the
+        # source-layer field is unused downstream. The V4.1 cross-check at
+        # model.cpp:3690 nonetheless rejects out-of-range sentinels (e.g. the
+        # dodge config's 9999) that are required to keep the *native* candidate
+        # filter off: model.py:548 has no source>=0 guard, so a -1 there
+        # activates mode-2 -> topk=0 -> EZ0026. Send -1 to C++ when the feature
+        # is off so the validation is skipped; the role loop above still uses the
+        # real sentinel to drive is_candidate_source/uses_candidate_filter (all
+        # False -> mode-0). Harmless for V3/V4 where 3690 is not reached.
+        xlite_config.candidate_source_layer = _cand_src if _cand_topk_blocks > 0 else -1
         xlite_config.index_rope_interleaved = getattr(hf_config, "indexer_rope_interleave", False)
         index_types: list[str] = list(map(lambda x: str(x).lower(), getattr(hf_config, "indexer_types", []) or []))
         xlite_config.index_full_mask = list(map(lambda x: x.startswith("full"), index_types))[: xlite_config.n_layers]
@@ -758,6 +821,21 @@ class DeepseekV4XliteModel(DeepseekV3XliteModel):
         xlite_config.index_head_dim = hf_config.index_head_dim
         xlite_config.index_n_heads = hf_config.index_n_heads
         xlite_config.index_topk = hf_config.index_topk
+        _cand_topk_blocks = int(getattr(hf_config, "candidate_topk_blocks", 0))
+        _cand_src = int(getattr(hf_config, "candidate_source_layer_id", -1))
+        xlite_config.candidate_topk_blocks = _cand_topk_blocks
+        xlite_config.candidate_block_size = int(getattr(hf_config, "candidate_block_size", 0))
+        # When the candidate pre-filter is disabled (topk_blocks == 0) the C++
+        # candidateMode derivation gates on topk>0 (model.cpp:1890), so the
+        # source-layer field is unused downstream. The V4.1 cross-check at
+        # model.cpp:3690 nonetheless rejects out-of-range sentinels (e.g. the
+        # dodge config's 9999) that are required to keep the *native* candidate
+        # filter off: model.py:548 has no source>=0 guard, so a -1 there
+        # activates mode-2 -> topk=0 -> EZ0026. Send -1 to C++ when the feature
+        # is off so the validation is skipped; the role loop above still uses the
+        # real sentinel to drive is_candidate_source/uses_candidate_filter (all
+        # False -> mode-0). Harmless for V3/V4 where 3690 is not reached.
+        xlite_config.candidate_source_layer = _cand_src if _cand_topk_blocks > 0 else -1
         rope_params: dict[str, Any] = getattr(hf_config, "rope_parameters", {}) or getattr(
             hf_config, "rope_scaling", {}
         )
@@ -925,9 +1003,20 @@ class DeepseekV4XliteModel(DeepseekV3XliteModel):
         beta_slow: float,
         device: torch.device,
     ) -> torch.Tensor:
-        """Precompute YaRN-scaled complex64 freqs_cis for RoPE."""
+        """Precompute YaRN-scaled complex64 freqs_cis for RoPE.
+
+        YaRN scaling is applied **unconditionally** when ``original_seq_len > 0`` (i.e. for
+        compress layers), matching native ``ComplexExpRotaryEmbedding.precompute_freqs_cis``
+        (rope_dsv4.py:334-384) which blends interpolation/extrapolation whenever
+        ``apply_yarn_scaling=True`` with no ``seqlen > original_seq_len`` guard. Native sets
+        ``use_yarn = compress_ratio > 0`` → ``apply_yarn_scaling=use_yarn`` for every ratio>0
+        layer, so all 38 ratio>0 layers (ratio-1 and ratio-2) get the blend at every sequence
+        length. Gating on ``end > original_seq_len`` (the old code) dropped the blend whenever
+        ``max_model_len <= original_seq_len`` (65536) — e.g. gate_run's 4096 — leaving every
+        ratio>0 layer on plain ``1/base^(i/dim)`` and diverging from native.
+        """
         inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float32) / dim))
-        if end > original_seq_len and original_seq_len > 0:
+        if original_seq_len > 0:
 
             def find_correction_dim(num_rotations):
                 return dim * math.log(original_seq_len / (num_rotations * 2 * math.pi)) / (2 * math.log(base))
@@ -946,8 +1035,13 @@ class DeepseekV4XliteModel(DeepseekV3XliteModel):
     def _precompute_rope_cache(self) -> list[torch.Tensor]:
         """Per-layer complex64 freqs_cis list.
 
-        Compress layers (ratio>1) use ``compress_rope_theta`` with YaRN enabled; non-compress
-        layers use ``rope_theta`` with YaRN disabled.
+        Layers with ``compress_ratio > 0`` (V4.1 ratios 1 and 2; V4 ratio 4) use
+        ``compress_rope_theta``; ratio==0 layers use ``rope_theta``. This mirrors native
+        ``DeepseekV41LayerRole.has_long_context`` (``compress_ratio > 0``, model.py:464-465)
+        feeding ``use_yarn`` → ``base = compress_rope_theta`` (model.py:619,706). V4.1 is the
+        first checkpoint with ratio==1 layers (layers 20-39); gating on ``ratio > 1`` as the V4
+        parent did leaves half the model on the wrong base (``rope_theta`` 10000 instead of
+        ``compress_rope_theta`` 160000) and garbles output from the first token.
         """
         cfg = self.xlite_config
         dim = cfg.rope_head_dim
@@ -955,7 +1049,7 @@ class DeepseekV4XliteModel(DeepseekV3XliteModel):
         compress_ratios = list(cfg.compress_ratios)
         freqs: list[torch.Tensor] = []
         for ratio in compress_ratios:
-            if ratio > 1:
+            if ratio > 0:
                 base = cfg.compress_rope_theta
                 osl = cfg.original_seq_len
             else:
@@ -1049,36 +1143,68 @@ class DeepseekV4XliteModel(DeepseekV3XliteModel):
         query_lens = torch.diff(qsl)[:num_reqs]
         cached_lens = torch.clamp(seq_lens[:num_reqs] - query_lens, min=0)
 
+        # H2D for the [num_reqs]-sized int32 planes. lens/cached_lens/query_start_loc share the
+        # same host view (CPU tensors) and the same device dtype, so a single packed H2D then a
+        # device-side view beats three separate small host->device copies (each copy pays a
+        # fixed launch/sync latency that dominates the ~tens of bytes transferred at low batch).
+        _ql32 = query_lens.to(torch.int32)
+        _cl32 = cached_lens.to(torch.int32)
+        _qsl32 = qsl[:num_reqs].to(torch.int32)
+        _packed_cpu = torch.cat([_ql32, _cl32, _qsl32])  # 3*num_reqs int32, one allocation
+        _packed_dev = _packed_cpu.to(self.device)
+        _base = num_reqs
         meta = AttnMetaV2()
-        meta.lens = query_lens.to(self.device, dtype=torch.int32)
-        meta.cached_lens = cached_lens.to(self.device, dtype=torch.int32)
+        meta.lens = _packed_dev[:_base]
+        meta.cached_lens = _packed_dev[_base:2 * _base]
+        meta.query_start_loc = _packed_dev[2 * _base:3 * _base]
         meta.lens_cpu = query_lens.tolist()
         meta.cached_lens_cpu = cached_lens.tolist()
-        # xlite query_start_loc is [num_reqs] (per-req query start, 0-prefixed) — drop the tail.
-        meta.query_start_loc = qsl[:num_reqs].to(self.device, dtype=torch.int32)
-        positions_flat = positions.reshape(-1)
-        meta.positions = positions_flat[:num_actual_tokens].to(self.device, dtype=torch.int64)
+
+        # positions: a single H2D (int64) feeds meta.positions; the int32 slot-mapping view is
+        # cast on-device (a cheap dtype view, not a second host->device copy). The slice is
+        # taken before the cast so only num_actual_tokens elements transfer.
+        positions_flat = positions.reshape(-1)[:num_actual_tokens]
+        meta.positions = positions_flat.to(self.device, dtype=torch.int64)
 
         # slot_mapping per plane: idx0/idx3 (indexer_state, state) use per-token abs-pos; the
         # write path derives each token's state slot from its absolute position. idx1/idx2
         # (indexer_k, compress_kv) are per-block (computed per row below); idx4 (swa_kv) is
         # vllm's per-token slot mapping.
-        positions = positions_flat[:num_actual_tokens].to(self.device, dtype=torch.int32)
+        positions = meta.positions.to(torch.int32)
         sm_fallback = torch.zeros(num_actual_tokens, dtype=torch.int32, device=self.device)
         # Flatten vllm's swa slot mapping: non-A5 hardware gives 2D [block_idx, block_offset]
         # pairs; convert to the 1D physical slot (block_idx*bs + offset). Padding pairs
         # (block_idx < 0) keep -1 so writes skip them. Absent slot mapping falls back to zeros.
         _swa_bs_default = self._cxa_block_sizes[4]
 
+        # _flatten_swa_sm is a pure transform of rm.slot_mapping (where + reshape). Probe
+        # confirmed that within one step the swa slot_mapping is shared 2:1 across the ratio>0
+        # template rows and the ratio==0 layers (ptr pattern [A, B, A, B]), so memoizing on the
+        # buffer identity skips the redundant where/reshape. A step's metadata is built once, so
+        # the buffer is not rewritten between calls in the same step.
+        _swa_sm_cache = {}
         def _flatten_swa_sm(rm):
             sm = rm.slot_mapping
             if sm is None:
                 return sm_fallback
+            swa_bs = _swa_bs_default
             if sm.ndim == 2:
                 swa_bs = int(getattr(rm, "storage_block_size", 0) or _swa_bs_default)
+            key = (sm.data_ptr(), sm.numel(), swa_bs)
+            hit = _swa_sm_cache.get(key)
+            if hit is not None:
+                return hit
+            if sm.ndim == 2:
                 _bidx, _boff = sm[:, 0], sm[:, 1]
+                # vllm fills unused slots (execute_dummy_batch keepalive / uniform-decode dummies)
+                # with -1 ("skip KV write" sentinel). Preserve -1 (int32 -> 0xFFFFFFFF) so the
+                # rope_complex_and_cache kernel sentinel (slot_idx != 0xFFFFFFFF) skips the paged
+                # cache write. Do NOT clamp to 0 — block 0 may hold a real request's KV, and a
+                # dummy writeback there silently corrupts it (run62 garble root cause #6).
                 sm = torch.where(_bidx >= 0, _bidx * swa_bs + _boff, _bidx)
-            return sm.reshape(-1)[:num_actual_tokens]
+            out = sm.reshape(-1)[:num_actual_tokens]
+            _swa_sm_cache[key] = out
+            return out
 
         # Per-layer block_tables/slot_mapping. vllm shares one template row per distinct
         # ratio>0 (sourced from its first layer); ratio==0 layers each own their row (independent
@@ -1165,24 +1291,672 @@ class DeepseekV4XliteModel(DeepseekV3XliteModel):
         ``n_blocks_b = ((cl_b+q_b)//r) - (cl_b//r)``. Each block's physical slot is
         ``block_table[b][(cl_b//r + j)//bs]*bs + (cl_b//r + j)%bs`` (bs = the cache's block
         size). For compress_kv the total length must equal the derived positions count.
+
+        Vectorized: rather than a per-request Python loop with per-request ``.item()`` /
+        ``torch.arange`` / indexing, the per-request boundaries are computed in one shot and
+        the physical slots for every request's blocks are gathered from ``bt_cpu`` in a single
+        batched indexing op, then one H2D. Inputs are CPU tensors so no NPU sync is involved.
         """
         bt_cpu = torch.as_tensor(block_table, device="cpu", dtype=torch.int32)
-        slots: list[torch.Tensor] = []
-        for b in range(num_reqs):
-            cl = int(cached_lens[b].item())
-            q = int(query_lens[b].item())
-            n_blocks = ((cl + q) // ratio) - (cl // ratio)
-            if n_blocks <= 0:
-                continue
-            logical = cl // ratio + torch.arange(n_blocks, dtype=torch.int32)  # cl/r + j
-            blk_idx = logical // block_size
-            offset = logical % block_size
-            row = bt_cpu[b]
-            phys = row[blk_idx] * block_size + offset
-            slots.append(phys)
-        if not slots:
+        # bt_cpu may be a single view shared across ratio>0 layers; ensure 2-D [num_reqs, cols].
+        if bt_cpu.ndim == 1:
+            bt_cpu = bt_cpu.unsqueeze(0)
+
+        # Per-request block counts and logical block ranges, all on CPU (int64 to avoid overflow
+        # in the cumulative sum before any slicing).
+        cl = cached_lens[:num_reqs].to(torch.int64)
+        q = query_lens[:num_reqs].to(torch.int64)
+        start_blk = cl // ratio                  # cl/r per request
+        n_blocks = (cl + q) // ratio - start_blk  # new blocks per request
+        total = int(n_blocks.sum().item())
+        if total <= 0:
             return torch.zeros(0, dtype=torch.int32, device=self.device)
-        return torch.cat(slots).to(self.device, dtype=torch.int32)
+
+        # Map each global block index -> (request, local j). cum_excl is the exclusive prefix
+        # sum of n_blocks; searchsorted maps block g to its owning request.
+        cum_excl = torch.cumsum(n_blocks, dim=0) - n_blocks
+        g = torch.arange(total, dtype=torch.int64)
+        req_id = torch.searchsorted(cum_excl + n_blocks, g, right=True).clamp(max=num_reqs - 1)
+        j = g - cum_excl[req_id]                  # local block index within its request
+
+        logical = start_blk[req_id] + j           # cl/r + j for each global block
+        blk_idx = logical // block_size
+        offset = logical % block_size
+        # Batched gather: physical block id from each request's block-table row, then the slot.
+        phys = bt_cpu[req_id, blk_idx] * block_size + offset
+        return phys.to(self.device, dtype=torch.int32)
+
+
+class DeepseekV41XliteModel(DeepseekV4XliteModel):
+    """xlite adapter for DeepSeek-V4.1-Flash (CXA + engram).
+
+    V4.1 differs from V4 in five ways that this adapter mirrors (see DSV4.1 design report §4.2):
+      * **No ratio==4 layers** — ``compress_ratios`` carries only {0,1,2}; the indexer is
+        role-driven (``is_index_source``), not gated on ``ratio==4``. There is no second
+        (4-piece) indexer compressor; index-K is derived from the shared compressor latent
+        via ``wk`` + ``k_norm`` (the B4 bypass path).
+      * **ratio1 compressor bypass** — ratio-1 layers have a bf16 ``wkv`` + ``norm`` only
+        (no ``wgate``/``state_cache``/``ape``); the C++ ``ForwardAttnCXACommon`` ratio==1
+        branch runs ``Matmul``+``RmsNorm``+``RopeComplexAndCache``. ratio-2 keeps the fp32
+        ``wkv``/``wgate`` + fp32 ``state_cache`` gate path. V4.1 has **no ``ape`` anywhere**.
+      * **Engram path** — layers in ``engram_layer_ids`` (V4.1 = [1, 14]) run an engram gate
+        on the residual before hc_pre; per-request lookup rows (one tensor per engram layer,
+        distinct tables) + a shared token mask are set via :meth:`Runtime.set_engram_inputs`.
+      * **Role-driven KV planes** — ``long_kv_cache``/``indexer.k_cache``/``compressor.state_cache``
+        are owned only by source layers; consumer layers alias them (vllm wires the alias at
+        build time, so per-layer extraction is a no-op alias). ``indexer_state`` does not
+        exist in V4.1 and is an empty placeholder in the CXA tuple.
+      * **hc_collapse, no hc_head** — the block ends with ``hc_collapse`` (no ``hc_head``
+        weights); ``ForwardLayersMhcEngram`` does the collapse in C++.
+    """
+
+    from vllm_ascend.attention.dsa_v1 import AscendDSAMetadata  # noqa: F811 — V4.1 reuses DSA metadata
+
+    _attn_metadata_type = AscendDSAMetadata  # type: ignore[assignment]
+    _supported_architectures = ["DeepseekV41ForCausalLM"]
+    _uses_v2: bool = True
+    _flatten_kv_cache_contiguous_check: bool = False
+
+    def _build_model_config(self) -> None:
+        hf_config = self.hf_text_config
+        if getattr(hf_config, "intermediate_size", None) is None:
+            hf_config.intermediate_size = hf_config.moe_intermediate_size
+        super(DeepseekV3XliteModel, self)._build_model_config()
+        xlite_config, hf_config = self.xlite_config, self.hf_text_config
+
+        xlite_config.attn_type = AttnCxA
+        xlite_config.n_kv_heads = 1
+        xlite_config.head_dim = hf_config.head_dim
+        xlite_config.rope_head_dim = hf_config.qk_rope_head_dim
+        xlite_config.nope_head_dim = hf_config.head_dim - hf_config.qk_rope_head_dim
+        xlite_config.v_head_dim = hf_config.head_dim
+        xlite_config.q_lora_rank = hf_config.q_lora_rank
+        xlite_config.kv_lora_rank = hf_config.head_dim
+        xlite_config.softmax_scale = hf_config.head_dim**-0.5
+
+        # V4.1 Flash w8a8 is topk-routed everywhere (no hash routing); num_hash_layers is absent,
+        # so default to 0 — tid2eid stays empty and model.cpp skips its size check.
+        xlite_config.scoring_func = ScoringFuncSqrtsoftplus
+        xlite_config.norm_topk_prob = True
+        xlite_config.n_hash_layers = getattr(hf_config, "num_hash_layers", 0)
+        xlite_config.n_dense_layers = 0
+
+        # CXA block sizes + per-layer compress ratios (trim trailing MTP entries to n_layers).
+        xlite_config.block_sizes = list(self._cxa_block_sizes)
+        compress_ratios = list(hf_config.compress_ratios)[: xlite_config.n_layers]
+        xlite_config.compress_ratios = compress_ratios
+
+        # Role config: V4.1 is role-driven, not ratio-driven. kv_source owns the compressor +
+        # long_kv write; index_source owns the indexer; only kv_source layers that are also
+        # index_source own the index-K (wk/k_norm). engram_slot maps an engram layer to its
+        # per-engram-layer weight slot.
+        kv_sources = list(getattr(hf_config, "kv_source_layer_ids", []) or [])
+        index_sources = list(getattr(hf_config, "index_source_layer_ids", []) or [])
+        candidate_source = int(getattr(hf_config, "candidate_source_layer_id", -1))
+        engram_layers = list(getattr(hf_config, "engram_layer_ids", []) or [])
+        n_layers = xlite_config.n_layers
+
+        def _latest_source(layer_idx: int, sources: list[int]) -> int:
+            s = -1
+            for src in sources:
+                if src <= layer_idx:
+                    s = src
+                else:
+                    break
+            return s
+
+        roles: list[V41LayerRole] = []
+        for i in range(n_layers):
+            kv_src = _latest_source(i, kv_sources)
+            idx_src = _latest_source(i, index_sources)
+            is_kv = i in kv_sources
+            is_idx = i in index_sources
+            engram_slot = engram_layers.index(i) if i in engram_layers else -1
+            r = V41LayerRole()
+            r.kv_source_layer = kv_src
+            r.index_source_layer = idx_src
+            r.is_kv_source = is_kv
+            r.is_index_source = is_idx
+            r.is_candidate_source = i == candidate_source
+            r.uses_candidate_filter = idx_src > candidate_source if candidate_source >= 0 else False
+            r.engram_slot = engram_slot
+            roles.append(r)
+        xlite_config.v41_roles = roles
+        xlite_config.engram_layer_ids = engram_layers
+
+        # Indexer C8 mask: V4.1 indexes on is_index_source layers (NOT ratio==4). The int8 index-K
+        # + scale live together in one plane (no separate 6th scale plane); index_c8_mask selects
+        # which layers run the C8 quant/cache-write path.
+        xlite_config.index_c8_mask = [r.is_index_source for r in roles]
+
+        # V4-specific scalar fields (V4.1 inherits these names).
+        xlite_config.o_groups = hf_config.o_groups
+        xlite_config.o_lora_rank = hf_config.o_lora_rank
+        xlite_config.window_size = hf_config.sliding_window
+        xlite_config.compress_rope_theta = hf_config.compress_rope_theta
+        xlite_config.index_head_dim = hf_config.index_head_dim
+        xlite_config.index_n_heads = hf_config.index_n_heads
+        xlite_config.index_topk = hf_config.index_topk
+        _cand_topk_blocks = int(getattr(hf_config, "candidate_topk_blocks", 0))
+        _cand_src = int(getattr(hf_config, "candidate_source_layer_id", -1))
+        xlite_config.candidate_topk_blocks = _cand_topk_blocks
+        xlite_config.candidate_block_size = int(getattr(hf_config, "candidate_block_size", 0))
+        # When the candidate pre-filter is disabled (topk_blocks == 0) the C++
+        # candidateMode derivation gates on topk>0 (model.cpp:1890), so the
+        # source-layer field is unused downstream. The V4.1 cross-check at
+        # model.cpp:3690 nonetheless rejects out-of-range sentinels (e.g. the
+        # dodge config's 9999) that are required to keep the *native* candidate
+        # filter off: model.py:548 has no source>=0 guard, so a -1 there
+        # activates mode-2 -> topk=0 -> EZ0026. Send -1 to C++ when the feature
+        # is off so the validation is skipped; the role loop above still uses the
+        # real sentinel to drive is_candidate_source/uses_candidate_filter (all
+        # False -> mode-0). Harmless for V3/V4 where 3690 is not reached.
+        xlite_config.candidate_source_layer = _cand_src if _cand_topk_blocks > 0 else -1
+        rope_params: dict[str, Any] = getattr(hf_config, "rope_parameters", {}) or getattr(
+            hf_config, "rope_scaling", {}
+        )
+        xlite_config.original_seq_len = rope_params.get(
+            "original_max_position_embeddings", getattr(hf_config, "max_position_embeddings", 0)
+        )
+        xlite_config.rope_factor = rope_params.get("factor", 1.0)
+        xlite_config.beta_fast = rope_params.get("beta_fast", getattr(hf_config, "beta_fast", 32))
+        xlite_config.beta_slow = rope_params.get("beta_slow", getattr(hf_config, "beta_slow", 1))
+        xlite_config.hc_mult = hf_config.hc_mult
+        xlite_config.hc_sinkhorn_iters = hf_config.hc_sinkhorn_iters
+        xlite_config.hc_eps = hf_config.hc_eps
+        xlite_config.swiglu_limit = hf_config.swiglu_limit
+
+    def _build_model(self) -> None:
+        xlite_model, xlite_config = self.xlite_model, self.xlite_config
+        layers, model_prefix = self._get_layers_and_model_prefix()
+        roles = list(xlite_config.v41_roles)
+        compress_ratios = list(xlite_config.compress_ratios)[: len(layers)]
+        kv_mask = [r.is_kv_source for r in roles]                       # owns compressor + long_kv write
+        idx_mask = [r.is_index_source for r in roles]                    # owns indexer (wq_b/weights_proj)
+        owns_k_mask = [r.is_kv_source and r.is_index_source for r in roles]  # owns wk/k_norm
+        ratio2_mask = [r.is_kv_source and compress_ratios[i] == 2 for i, r in enumerate(roles)]
+
+        # Norm kernels read weights as bf16 (matching native RMSNorm's weight.to(dtype)).
+        def _bf16(w: torch.Tensor) -> torch.Tensor:
+            return w.to(torch.bfloat16).contiguous()
+
+        xlite_model.embed = get_dotted_attr(self.npu_runnable, f"{model_prefix}model.embed_tokens.weight", raises=True)
+        xlite_model.norm = _bf16(get_dotted_attr(self.npu_runnable, f"{model_prefix}model.norm.weight", raises=True))
+        if self.vllm_config.model_config.hf_config.tie_word_embeddings:
+            xlite_model.head = xlite_model.embed
+        else:
+            xlite_model.head = get_dotted_attr(self.npu_runnable, f"{model_prefix}lm_head.weight", raises=True)
+        xlite_model.attn_norm = get_layer_weights(layers, "input_layernorm.weight", post_processor=_bf16)
+        xlite_model.mlp_norm = get_layer_weights(layers, "post_attention_layernorm.weight", post_processor=_bf16)
+
+        # CxA attention weights (W8A8_DYNAMIC: wq_a/wkv/wq_b; wo_a/wo_b FLOAT). wq_b reuses mla_q_b.
+        self.init_matmul_weights(layers, "attn_wq_a", "self_attn.wq_a")
+        self.init_matmul_weights(layers, "attn_wkv", "self_attn.wkv")
+        self.init_matmul_weights(layers, "mla_q_b", "self_attn.wq_b")
+        self.init_matmul_weights(layers, "idx_wq_b", "self_attn.indexer.wq_b", mask=idx_mask)
+
+        def _wo_a_view(w: torch.Tensor) -> torch.Tensor:
+            if w.ndim == 3:
+                w = w.squeeze(0)
+            return w.t().contiguous() if w.shape[0] != self.xlite_config.o_lora_rank else w
+
+        xlite_model.attn_wo_a = get_layer_weights(layers, "self_attn.wo_a.weight", post_processor=_wo_a_view)
+        xlite_model.attn_wo_b = get_layer_weights(layers, "self_attn.wo_b.weight")
+        xlite_model.attn_sink = get_layer_weights(layers, "self_attn.attn_sink")
+        xlite_model.mla_q_norm = get_layer_weights(layers, "self_attn.q_norm.weight", post_processor=_bf16)
+        xlite_model.mla_kv_norm = get_layer_weights(layers, "self_attn.kv_norm.weight", post_processor=_bf16)
+        xlite_model.attn_out = []
+
+        # Compressor (kv_source layers only). V4.1 has NO ape. ratio2: fp32 wkv/wgate + state;
+        # ratio1: bf16 wkv only (bypass path, no gate/state). comp_norm is always bf16. comp_w_kv
+        # dtype is per-ratio: ratio2 fp32 (gate GEMM is fp32), ratio1 bf16 (bypass matmul).
+        def _comp_w_kv_proc(i: int) -> Callable[[torch.Tensor], torch.Tensor]:
+            return (lambda w: w.to(torch.float32).contiguous()) if ratio2_mask[i] else (
+                lambda w: w.to(torch.bfloat16).contiguous()
+            )
+
+        xlite_model.comp_w_kv = [
+            (get_layer_weights([layers[i]], "self_attn.compressor.wkv.weight",
+                               post_processor=_comp_w_kv_proc(i))[0]
+             if kv_mask[i] else torch.empty(0, dtype=torch.float32))
+            for i in range(len(layers))
+        ]
+        xlite_model.comp_w_gate = [
+            (get_layer_weights([layers[i]], "self_attn.compressor.wgate.weight",
+                               post_processor=lambda w: w.to(torch.float32).contiguous())[0]
+            if ratio2_mask[i] else torch.empty(0, dtype=torch.float32))
+            for i in range(len(layers))
+        ]
+        xlite_model.comp_norm = [
+            (get_layer_weights([layers[i]], "self_attn.compressor.norm.weight", post_processor=_bf16)[0]
+             if kv_mask[i] else torch.empty(0, dtype=torch.bfloat16))
+            for i in range(len(layers))
+        ]
+        # V4.1 compressor has no ape; fill comp_ape with empty placeholders (one per layer) so the
+        # C++ checkLayersDims size check passes — the kernel is ape nullptr-gated and skips them.
+        xlite_model.comp_ape = [torch.empty(0, dtype=torch.float32) for _ in range(len(layers))]
+        # V4.1 has no idxComp (second indexer compressor); fill idx_comp_* with empty placeholders.
+        xlite_model.idx_comp_ape = [torch.empty(0, dtype=torch.float32) for _ in range(len(layers))]
+        xlite_model.idx_comp_w_kv = [torch.empty(0, dtype=torch.float32) for _ in range(len(layers))]
+        xlite_model.idx_comp_w_gate = [torch.empty(0, dtype=torch.float32) for _ in range(len(layers))]
+        xlite_model.idx_comp_norm = [torch.empty(0, dtype=torch.bfloat16) for _ in range(len(layers))]
+
+        # Indexer: V4.1 has NO second compressor (no idx_comp_*). index_source layers own wq_b
+        # (W8A8, bound above) + weights_proj (unquantized); owns_k layers (kv_source ∧ index_source)
+        # additionally own wk + k_norm for the latent→wk→k_norm→rope→quant index-K write path.
+        # wk/k_norm/weights_proj are plain bf16 Linears (no quant_config), so they bypass
+        # init_matmul_weights even in the W8A8 model.
+        xlite_model.idx_w_k = [
+            (get_layer_weights([layers[i]], "self_attn.indexer.wk.weight",
+                               post_processor=lambda w: w.to(torch.bfloat16).contiguous())[0]
+             if owns_k_mask[i] else torch.empty(0, dtype=torch.bfloat16))
+            for i in range(len(layers))
+        ]
+        xlite_model.idx_k_norm = [
+            (get_layer_weights([layers[i]], "self_attn.indexer.k_norm.weight", post_processor=_bf16)[0]
+             if owns_k_mask[i] else torch.empty(0, dtype=torch.bfloat16))
+            for i in range(len(layers))
+        ]
+        xlite_model.idx_weights_proj = get_layer_weights(
+            layers, "self_attn.indexer.weights_proj.weight", mask=idx_mask
+        )
+
+        # Multi-stage Hyper-Connections (per-layer direct params). V4.1 has no hc_head (ends with
+        # hc_collapse, done in C++ ForwardLayersMhcEngram); skip the hc_head_* model-level params.
+        for attr in ("hc_attn_fn", "hc_ffn_fn", "hc_attn_base", "hc_ffn_base", "hc_attn_scale", "hc_ffn_scale"):
+            setattr(xlite_model, attr, get_layer_weights(layers, attr))
+
+        # MoE: gate (FLOAT), gate_bias (e_score_correction_bias), shared + routed experts (W8A8).
+        mlp_prefix = self._decoder_layer_mlp_module
+        # Bind the routed-gate weight in fp32 (like native's precast fp32 gate weight, and like
+        # gate_bias below): the gate GEMM, topk scores and routing weights then all run fp32.
+        # V4.1's 384-expert top-6 margins (native p50≈0.0025, p1≈8e-5) sit below the bf16 logit
+        # grid noise (~0.005), so bf16 logits flip ~13% of tokens' expert sets per layer vs
+        # native (mostly via 6th/7th-place exact-tie collapse) and compound into off-task
+        # output on long prompts. fp32 logits put the grid noise (~1e-6) far below the margins.
+        # The C++ side is dtype-dispatched: XliteOpMatmul casts the bf16 input up and runs
+        # matmul_float; sqrtsoftplus_hash_topk_float and the fp32-weights unpermutation variants
+        # already exist, so no kernel change is needed.
+        xlite_model.gate = get_layer_weights(
+            layers, f"{mlp_prefix}.gate.weight",
+            post_processor=lambda w: w.to(torch.float32).contiguous(),
+        )
+        xlite_config.gate_captured = self.is_tensor_nz(xlite_model.gate[0]) if xlite_model.gate else False
+        xlite_model.gate_bias = [
+            (
+                b.to(torch.float32)
+                if (b := get_dotted_attr(layer, f"{mlp_prefix}.gate.e_score_correction_bias")) is not None
+                else torch.empty(0, dtype=torch.float32)
+            )
+            for layer in layers
+        ]
+        xlite_model.tid2eid = []  # V4.1 Flash w8a8 is topk-routed (no hash layers)
+        self.init_matmul_weights(layers, "se_up_gate", f"{mlp_prefix}.shared_experts.gate_up_proj")
+        self.init_matmul_weights(layers, "se_down", f"{mlp_prefix}.shared_experts.down_proj")
+
+        re_prefix = f"{mlp_prefix}.experts.routed_experts"
+        re_kwargs: WeightGetterConfig = {"secondary_flattening": f"{re_prefix}.local_num_experts"}
+        xlite_model.re_up_gate = get_layer_weights(layers, f"{re_prefix}.w13_weight", **re_kwargs)
+        xlite_model.re_down = get_layer_weights(layers, f"{re_prefix}.w2_weight", **re_kwargs)
+        xlite_config.experts_weight_nz = bool(xlite_model.re_up_gate) and self.is_tensor_nz(xlite_model.re_up_gate[0])
+        xlite_config.experts_weight_transpose = True
+        if self.quantization:
+            re_kwargs["post_processor"] = self._transform_deq_scale
+            xlite_model.re_up_gate_deq_scale = get_layer_weights(layers, f"{re_prefix}.w13_weight_scale", **re_kwargs)
+            xlite_model.re_down_deq_scale = get_layer_weights(layers, f"{re_prefix}.w2_weight_scale", **re_kwargs)
+            xlite_config.quant_attn_weight_nz = bool(xlite_model.attn_wkv) and self.is_tensor_nz(
+                xlite_model.attn_wkv[0]
+            )
+            xlite_config.quant_attn_weight_transpose = True
+
+        # Engram weights (per-engram-layer, indexed by position in engram_layer_ids). wkv is W8A8
+        # (ReplicatedLinear); q_weight/k_weight are bf16 Parameters. rotation is a single model-level
+        # [32,32] buffer already collapsed by the native loader (read straight off the runnable model).
+        engram_layers = list(xlite_config.engram_layer_ids)
+        if engram_layers:
+            engram_layer_modules = [layers[i] for i in engram_layers]
+            self.init_matmul_weights(engram_layer_modules, "engram_wkv", "engram.wkv")
+            xlite_model.engram_q_weight = get_layer_weights(
+                engram_layer_modules, "engram.q_weight",
+                post_processor=lambda w: w.to(torch.bfloat16).contiguous(),
+            )
+            xlite_model.engram_k_weight = get_layer_weights(
+                engram_layer_modules, "engram.k_weight",
+                post_processor=lambda w: w.to(torch.bfloat16).contiguous(),
+            )
+            rotation = get_dotted_attr(self.npu_runnable, f"{model_prefix}model.engram_rotation")
+            rot_cfg = getattr(self.hf_text_config, "engram_rotation_config", {}) or {}
+            if rotation is not None and rot_cfg.get("value_projection_rotated", False):
+                xlite_model.engram_rotation = rotation.to(torch.float32).contiguous()
+            else:
+                xlite_model.engram_rotation = torch.empty(0, dtype=torch.float32)
+
+    # ----- KV cache: vllm per-plane pools -> xlite CXA tuple (V4.1 plane paths) -----
+
+    def extract_kv_cache(self, kv_caches: list[torch.Tensor], /) -> list[tuple[torch.Tensor, ...]]:
+        """Build the per-layer CXA tuple for V4.1.
+
+        Plane order matches :class:`CxaCacheIndex`: ``(indexer_state, indexer_k, compress_kv,
+        state, swa_kv)``. V4.1 has no ``indexer_state`` (the indexer has no second compressor), so
+        slot 0 is always an empty placeholder. ``indexer_k`` is sourced from the indexer k_cache,
+        which exposes a ``(k, scale)`` tuple on owning layers; consumer layers alias a source
+        layer's cache (vllm wires the alias at build time, so per-layer extraction is a no-op).
+        ``compress_kv`` is the ``long_kv_cache``; ``state`` is the compressor state (ratio-2
+        kv_source only); ``swa_kv`` is the per-layer SWA cache.
+        """
+        layers, _ = self._get_layers_and_model_prefix()
+        compress_ratios = list(self.xlite_config.compress_ratios)
+        roles = list(self.xlite_config.v41_roles)
+        n_layers = self.xlite_config.n_layers
+        out: list[tuple[torch.Tensor, ...]] = []
+        for i, layer in enumerate(layers[:n_layers]):
+            ratio = compress_ratios[i] if i < len(compress_ratios) else 0
+            role = roles[i] if i < len(roles) else None
+            swa = self._unwrap_cache(layer.self_attn.dsa_attn.swa_cache_layer.kv_cache)
+            # long_kv_cache (compress KV) exists ONLY on kv_source layers (model.py:716 gates
+            # long_kv_cache on role.is_kv_source). Consumer ratio>0 layers READ the source
+            # layer's cache — vllm's native path aliases via long_kv_source_prefix, but the
+            # attribute is not mirrored onto consumer layers, so getattr returns None and the
+            # CXA kernel reads ptr=0 (run47 PROBE-D1b-CXA-ARGS: L3 cmpKv.ptr=(nil) → 507057).
+            # Bind the source layer's long_kv_cache explicitly (same pattern as indexer_k below).
+            if role is not None and role.is_kv_source:
+                compress = self._unwrap_cache(layer.self_attn.long_kv_cache.kv_cache)
+            elif role is not None and role.kv_source_layer >= 0:
+                compress = self._unwrap_cache(
+                    layers[role.kv_source_layer].self_attn.long_kv_cache.kv_cache)
+            else:
+                compress = torch.empty(0, dtype=torch.bfloat16, device=self.device)
+            # indexer.k_cache exposes (k, scale) on owning layers; consumer index_source layers
+            # read the source alias. Non-index layers get an empty placeholder.
+            # owns_k layers (kv_source ∧ index_source) own k_cache; consumer index_source
+            # layers (is_index_source but not is_kv_source) only have the indexer module
+            # (owns_k=False → no k_cache attr, indexer.py:84), so they alias the kv_source's
+            # k_cache. The C++ runtime requires non-empty index_k on every is_index_source
+            # layer because consumers also run TopK reading the source's index-K (native
+            # aliasing: index_k_source_prefix = kv_source_layer's indexer.k_cache, model.py:747).
+            indexer_k: torch.Tensor
+            indexer_scale: torch.Tensor | None = None
+            if role is not None and role.is_index_source:
+                src = layer if role.is_kv_source else layers[role.kv_source_layer]
+                ik = self._unwrap_cache(src.self_attn.indexer.k_cache.kv_cache)
+                if isinstance(ik, (tuple, list)):
+                    indexer_k, indexer_scale = ik[0], ik[1]
+                else:
+                    indexer_k = ik
+            else:
+                indexer_k = torch.empty(0, dtype=torch.bfloat16, device=self.device)
+            # compressor state exists only on ratio-2 kv_source layers (ratio-1 bypass has none).
+            if ratio == 2 and role is not None and role.is_kv_source:
+                state = self._unwrap_cache(layer.self_attn.compressor.state_cache.kv_cache)
+            else:
+                state = torch.empty(0, dtype=torch.bfloat16, device=self.device)
+            # indexer_state: V4.1 has no indexer compressor → always empty (kernel skips it).
+            indexer_state = torch.empty(0, dtype=torch.bfloat16, device=self.device)
+            if indexer_scale is not None:
+                out.append((indexer_state, indexer_k, compress, state, swa, indexer_scale))
+            else:
+                out.append((indexer_state, indexer_k, compress, state, swa))
+        return out
+
+    # ----- Engram: per-request lookup rows + token mask for the engram gate -----
+
+    def prepare_engram_inputs(
+        self, npu_runnable: nn.Module, input_ids: torch.Tensor, positions: torch.Tensor
+    ) -> tuple[list[torch.Tensor], torch.Tensor]:
+        """Run the runnable's engram hash + lookup and shape the output for ``set_engram_inputs``.
+
+        The eager (non-FULL) path: hash + lookup + dequant run synchronously here, producing a
+        dict ``{layer_id: [T, ngram_cols] bf16}`` and a ``[T]`` bool mask. We return the rows in
+        ``engram_layer_ids`` order (one tensor per engram layer) and the mask cast to int32 (the
+        C++ kernel reads mask as int32, not bool).
+
+        V4.1 engram hashing requires device ``query_start_loc`` + ``lookback_token_ids`` (MRV2 is
+        slotless: ``use_slot_cache=False`` so ``prepare_engram`` raises without lookback). The
+        native V2 runner gathers these in ``EngramModelState.prepare_engram_inputs`` (sourcing
+        ``lookback_token_ids`` from the runner's per-request token history via
+        ``_gather_lookback_kernel``) and stashes them in ``model_state._engram_inputs``; the
+        ``DeepseekV41Model`` then runs the real hash/lookup through a ``forward`` pre-hook
+        (``_prepare_engram_before_forward`` → ``model_state.prepare_engram()``).
+
+        The xlite V2 path bypasses ``model.forward`` (it calls ``xlite_model.forward_v2``
+        directly), so that pre-hook never fires and ``_engram_inputs`` stays populated when
+        ``__call__`` runs. Mirror the pre-hook here: call ``model_state.prepare_engram()``, which
+        consumes ``_engram_inputs`` and returns the capacity-sized ``engram_lookups`` dict +
+        ``engram_mask`` produced by the real hash/lookup. Calling the low-level
+        ``prepare_engram(input_ids, positions)`` directly (as the V4 parent does) is wrong for
+        V4.1: it omits ``query_start_loc``/``lookback_token_ids``, so ``hashing`` evaluates False,
+        the dummy-hash branch runs, lookups come back empty, ``_engramRowsVec`` is empty, and the
+        engram gate is skipped on layers 1/14 — producing garbled output from token 1.
+        """
+        engram_layer_ids = list(self.xlite_config.engram_layer_ids)
+        if not engram_layer_ids:
+            return [], torch.empty(0, dtype=torch.int32)
+        # ``prepare_engram`` returns {} when there is nothing to publish (engram disabled, or
+        # ``_engram_inputs`` already consumed / never gathered for this step — e.g. a DP keepalive
+        # dummy batch whose prepare_inputs path did not populate it). An empty result skips the
+        # engram gate, which is correct for those cases.
+        model_state = getattr(self.npu_runner, "model_state", None)
+        prepare_engram = getattr(model_state, "prepare_engram", None) if model_state is not None else None
+        graph_inputs: dict = prepare_engram() if prepare_engram is not None else {}
+        lookups: dict = graph_inputs.get("engram_lookups", {})
+        token_mask: torch.Tensor = graph_inputs.get("engram_mask")
+        if not lookups or token_mask is None:
+            return [], torch.empty(0, dtype=torch.int32)
+        # The persistent lookup/mask buffers are capacity-sized (``_engram_max_tokens``); slice to
+        # the actual token count for this forward (mirrors ``DeepseekV41Model.forward`` slicing
+        # ``lookups``/``token_mask`` to ``full_num_tokens``).
+        num_tokens = input_ids.shape[0]
+        rows_vec = [lookups[lid][:num_tokens] for lid in engram_layer_ids]
+        mask = token_mask[:num_tokens].to(torch.int32)
+        return rows_vec, mask
+
+    # ----- AttnMetaV2: V4.1 role-driven translation (no compress_ratio==4 source) -----
+
+    def _build_attn_meta_v2(self, attn_metadata: dict, positions: torch.Tensor, num_tokens: int) -> AttnMetaV2:
+        """Build an :class:`AttnMetaV2` for V4.1.
+
+        Unlike V4 (which sources the 5 planes from the first ``compress_ratio==4`` layer), V4.1
+        has no ratio==4 layer. Planes are sourced from the kv_source layers by role; consumer
+        layers reuse the source row (vllm aliases their metadata). The flat default is the first
+        kv_source layer's row.
+        """
+        roles = list(self.xlite_config.v41_roles)
+        compress_ratios = list(self.xlite_config.compress_ratios)
+        kv_sources = [i for i, r in enumerate(roles) if r.is_kv_source]
+        if not kv_sources:
+            raise RuntimeError("xlite V4.1: no kv_source layer to source CXA metadata from")
+        c0 = kv_sources[0]  # first kv_source layer sources the flat-default row
+        # V4.1-Flash w8a8 loads as a multimodal wrapper: the runnable exposes
+        # ``npu_runnable.language_model.model.layers`` (not ``.model.layers``), so vllm keys the
+        # per-layer DSA metadata with a leading ``language_model.`` prefix. The V4 parent hardcodes
+        # ``model.layers.*`` and works only because V4-Flash's runnable is a plain text model
+        # (no wrapper, empty prefix). Derive the prefix from the runnable so both shapes resolve.
+        _, model_prefix = self._get_layers_and_model_prefix()
+        swa_meta = attn_metadata.get(f"{model_prefix}model.layers.{c0}.self_attn.swa_cache")
+        if swa_meta is None:
+            _keys = list(attn_metadata.keys()) if hasattr(attn_metadata, "keys") else type(attn_metadata).__name__
+            raise RuntimeError(
+                f"xlite V4.1: SWA metadata not found in forward context. "
+                f"Looked for {model_prefix}model.layers.{c0}.self_attn.swa_cache. "
+                f"type={type(attn_metadata).__name__}, "
+                f"keys(first 30)={_keys[:30] if isinstance(_keys, list) else _keys}"
+            )
+        # V4.1's AscendDSAV41Metadata flattens the per-request fields that V4-Flash nests under
+        # ``.req_metadata`` (seq_lens/query_start_loc/block_table are direct attributes, and there
+        # is no req_metadata sub-object). Read them straight off swa_meta.
+        num_actual_tokens = int(swa_meta.num_actual_tokens)
+        seq_lens = torch.as_tensor(swa_meta.seq_lens, device="cpu")
+        qsl = torch.as_tensor(swa_meta.query_start_loc, device="cpu")
+        num_reqs = max(1, qsl.shape[0] - 1)
+        query_lens = torch.diff(qsl)[:num_reqs]
+        # positions are vllm's absolute (prefix-aware) token positions: common.positions =
+        # num_computed_tokens[req] + query_pos. The cached_lens the compressor and CXA read
+        # kernel expect is the cumulative count of tokens already in the cache BEFORE this
+        # request's query = num_computed_tokens[req]. That is exactly the absolute position of
+        # the request's first query token (positions_flat[query_start_loc[b]]), because the
+        # first query token's query_pos is 0.
+        #
+        # Deriving cached_lens from positions (not seq_lens) is REQUIRED under prefix caching +
+        # V4.1 SWA bounded replay: the SWA plane's seq_lens is replay-rebased to the window
+        # (dsa_v41.py:1241, e.g. 90 at a 9-token prefix-hit prefill while the true cumulative is
+        # 99), so `seq_lens - query_lens` yields 0 instead of the true prefix count 9. The
+        # compressor would then write compress-KV at positions (0/r+j)*r instead of (9/r+j)*r —
+        # shifted by the prefix offset — and the decode read (which uses the cumulative cl=99)
+        # would hit a gap + shifted content, garbling from token 1. xlite passes absolute
+        # positions to the kernels (never rebases them like native's SWA replay does), so the cl
+        # must be absolute too. V4 has no bounded replay, so its seq_lens is already cumulative
+        # and the parent's `seq_lens - query_lens` formula coincides with this; V4.1 diverges.
+        positions_flat_cpu = positions.reshape(-1)[:num_actual_tokens].to("cpu", dtype=torch.int64)
+        # first-pos index per request = query_start_loc[b]; clamp guards padding tail tokens
+        # beyond num_actual_tokens (qsl may carry a +1 sentinel for the [num_reqs+1] shape).
+        _first_pos_idx = qsl[:num_reqs].clamp(max=num_actual_tokens - 1).to(torch.int64)
+        cached_lens = positions_flat_cpu[_first_pos_idx].to(torch.int32)
+
+        _ql32 = query_lens.to(torch.int32)
+        _cl32 = cached_lens.to(torch.int32)
+        _qsl32 = qsl[:num_reqs].to(torch.int32)
+        _packed_cpu = torch.cat([_ql32, _cl32, _qsl32])
+        _packed_dev = _packed_cpu.to(self.device)
+        _base = num_reqs
+        meta = AttnMetaV2()
+        meta.lens = _packed_dev[:_base]
+        meta.cached_lens = _packed_dev[_base:2 * _base]
+        meta.query_start_loc = _packed_dev[2 * _base:3 * _base]
+        meta.lens_cpu = query_lens.tolist()
+        meta.cached_lens_cpu = cached_lens.tolist()
+
+        positions_flat = positions_flat_cpu
+        meta.positions = positions_flat.to(self.device, dtype=torch.int64)
+        positions_i32 = meta.positions.to(torch.int32)
+        sm_fallback = torch.zeros(num_actual_tokens, dtype=torch.int32, device=self.device)
+        _swa_bs_default = self._cxa_block_sizes[4]
+
+        _swa_sm_cache: dict = {}
+
+        def _flatten_swa_sm(rm):
+            sm = rm.slot_mapping
+            if sm is None:
+                return sm_fallback
+            swa_bs = _swa_bs_default
+            if sm.ndim == 2:
+                swa_bs = int(getattr(rm, "storage_block_size", 0) or _swa_bs_default)
+            key = (sm.data_ptr(), sm.numel(), swa_bs)
+            hit = _swa_sm_cache.get(key)
+            if hit is not None:
+                return hit
+            if sm.ndim == 2:
+                _bidx, _boff = sm[:, 0], sm[:, 1]
+                # vllm fills unused slots (execute_dummy_batch keepalive / uniform-decode dummies)
+                # with -1 ("skip KV write" sentinel). Preserve -1 (int32 -> 0xFFFFFFFF) so the
+                # rope_complex_and_cache kernel sentinel (slot_idx != 0xFFFFFFFF) skips the paged
+                # cache write. Do NOT clamp to 0 — block 0 may hold a real request's KV, and a
+                # dummy writeback there silently corrupts it (run62 garble root cause #6).
+                sm = torch.where(_bidx >= 0, _bidx * swa_bs + _boff, _bidx)
+            out = sm.reshape(-1)[:num_actual_tokens]
+            _swa_sm_cache[key] = out
+            return out
+
+        # V4.1 plane suffixes differ from V4: compress is long_kv_cache (not {prefix}.attn), and
+        # indexer_state does not exist (kept as a lookup that always misses → _empty).
+        _suf = {
+            "indexer_state": ".indexer.compressor.state_cache",  # absent in V4.1 → always _empty
+            "indexer": ".indexer.k_cache",
+            "compress": ".long_kv_cache",
+            "state": ".compressor.state_cache",
+            "swa": ".swa_cache",
+        }
+        _order = ["indexer_state", "indexer", "compress", "state", "swa"]
+        _empty = torch.zeros(0, dtype=torch.int32, device=self.device)
+
+        # Per-source template rows: kv_source owns compress/state; index_source owns indexer.
+        # Consumer layers (ratio>0 non-source) reuse the source row via aliasing.
+        def _row(i: int) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+            bt_row, sm_row = [], []
+            for pn in _order:
+                entry = attn_metadata.get(f"{model_prefix}model.layers.{i}.self_attn{_suf[pn]}")
+                # V4.1 metadata has no req_metadata sub-object; block_table is a direct attribute.
+                # `block_table` is None on non-owning cache kinds (e.g. a folded index spec), so
+                # gate on the attribute itself.
+                if entry is None:
+                    bt_row.append(_empty)
+                    sm_row.append(_empty)
+                    continue
+                bt = entry.block_table
+                bt_row.append(bt if torch.is_tensor(bt) and bt.numel() else _empty)
+                if pn in ("indexer_state", "state"):
+                    sm_row.append(positions_i32)
+                elif pn == "compress":
+                    # long_kv storage block_size = config_block_size // ratio
+                    # (AscendMLAAttentionSpec tokens_per_state=compress_ratio), so the
+                    # per-block slot's physical block id / offset are in storage units.
+                    sm_row.append(
+                        self._compress_block_slot_mapping(
+                            bt_row[-1], compress_ratios[i],
+                            self._cxa_block_sizes[2] // max(1, compress_ratios[i]),
+                            cached_lens, query_lens, num_reqs,
+                        )
+                    )
+                elif pn == "swa":
+                    sm_row.append(_flatten_swa_sm(entry))
+                elif pn == "indexer":
+                    # index_source layers own the indexer block table; slot mapping is
+                    # per-block at the layer's compress ratio (the indexer groups tokens the
+                    # same way compress_kv does: n_blocks = (cl+q)//ratio - cl//ratio).
+                    # V4 hardcoded ratio==4 here; V4.1 has no ratio==4 — ratio-2 layers
+                    # yield 5 blocks for a 10-token query (matches kernel x:[5,128]).
+                    # storage block_size = config_block_size // ratio (tokens_per_state).
+                    sm_row.append(
+                        self._compress_block_slot_mapping(
+                            bt_row[-1], compress_ratios[i],
+                            self._cxa_block_sizes[1] // max(1, compress_ratios[i]),
+                            cached_lens, query_lens, num_reqs,
+                        )
+                        if roles[i].is_index_source
+                        else _empty
+                    )
+            return bt_row, sm_row
+
+        # SWA plane (index 4) for a layer's OWN scheduler group. Every layer owns a distinct
+        # swa_cache and writes its SWA K/V at its own group's block_id (attn_utils.py:683
+        # populates attn_metadata[layer_name] for every layer; model.py:627 creates a
+        # swa_cache per layer). Consumer layers MUST use their own SWA block_table, not the
+        # source's: the source's SWA block_id belongs to the source's scheduler group, and
+        # with layer_stride=0 (cache_config.py:288) a consumer writing that block_id into its
+        # own same-tuple physical tensor overwrites another layer's SWA K (run75 PROBE-SWASLOTS:
+        # L4 tuple-0 using src L2's g0 block 10 clobbered L0 at block 10 -> token-1 garble).
+        def _swa_row(i: int) -> tuple[torch.Tensor, torch.Tensor]:
+            entry = attn_metadata.get(f"{model_prefix}model.layers.{i}.self_attn{_suf['swa']}")
+            if entry is None:
+                return _empty, _empty
+            bt = entry.block_table
+            bt = bt if torch.is_tensor(bt) and bt.numel() else _empty
+            return bt, _flatten_swa_sm(entry)
+
+        # Build one template row per kv_source layer; each layer picks its shared planes
+        # (indexer/compress/state) from its latest kv_source (consumer aliasing), but keeps
+        # its OWN SWA plane. ratio==0 layers own all planes (independent pool).
+        _kv_src_rows = {i: _row(i) for i in kv_sources}
+        _r0_rows = {i: _row(i) for i, r in enumerate(roles) if compress_ratios[i] == 0}
+        _expanded = []
+        for i, r in enumerate(roles):
+            if compress_ratios[i] == 0:
+                _expanded.append(_r0_rows[i])
+            else:
+                # Shared planes 0-3 (indexer/compress/state) come from the source's row
+                # (genuinely aliased — consumers read compressed KV from the source cache);
+                # SWA plane 4 comes from this layer's own group (each layer writes its own SWA).
+                src_bt, src_sm = _kv_src_rows[r.kv_source_layer]
+                own_swa_bt, own_swa_sm = _swa_row(i)
+                bt = list(src_bt)
+                sm = list(src_sm)
+                bt[4] = own_swa_bt
+                sm[4] = own_swa_sm
+                _expanded.append((bt, sm))
+        meta.block_tables, meta.slot_mapping = _kv_src_rows[c0]
+        meta.block_tables_per_layer = [bt for bt, _ in _expanded]
+        meta.slot_mapping_per_layer = [sm for _, sm in _expanded]
+
+        return meta
 
 
 class MiniMaxM2XliteModel(StandardXliteModel):
@@ -1270,8 +2044,20 @@ class XliteWrapper:
         )
         # The xlite token budget: batches with more tokens (max across DP ranks) are routed to the native runnable.
         self.max_tokens = xlite_config.max_m
+        # XLITE_POOL_MAX control leg: pools are raised for capacity, but the routing
+        # gate must stay at the decode-sized budget so routing is IDENTICAL to pure
+        # decode-only — only pool capacity differs vs the 48.71 baseline.
+        if os.environ.get("XLITE_POOL_MAX") and not self.full_mode:
+            _sched = vllm_config.scheduler_config
+            _gate = min(_sched.max_num_batched_tokens,
+                        _sched.max_num_seqs * (getattr(vllm_config.speculative_config,
+                                                      "num_speculative_tokens", 0) + 1))
+            self.max_tokens = _gate
+        # Sized by the pool budget (xlite_config.max_m), not the routing gate: pool-raised
+        # decode-only legs (XLITE_POOL_MAX) route MNT-sized forwards through xlite
+        # while the gate may stay at the decode-sized budget.
         self.hidden_states = torch.empty(
-            self.max_tokens, xlite_config.hidden_size, device=self.device, dtype=self.adapter_xlite_model.dtype
+            xlite_config.max_m, xlite_config.hidden_size, device=self.device, dtype=self.adapter_xlite_model.dtype
         )
 
         rt_pool_size = self.xlite_model.get_tensor_pool_size()
@@ -1345,6 +2131,12 @@ class XliteWrapper:
                 num_tokens = dp_metadata.num_tokens_across_dp_cpu.max().item()
             else:
                 num_tokens = attn_metadata.num_actual_tokens
+        # Batches exceeding the xlite token budget (max across DP ranks) fall
+        # back to the native acl runnable. decode-only normally clamps this
+        # budget to the decode size; XLITE_ROUTE_MAX raises it so prefill
+        # recompute rewrites also run through the xlite writer (avoiding the
+        # native recompute write-mismatch), while MNT-sized head chunks stay
+        # native. XLITE_POOL_MAX (full mode) raises pool capacity alone.
         if num_tokens > self.max_tokens:
             if self.full_mode:
                 logger.warning_once(
@@ -1372,6 +2164,16 @@ class XliteWrapper:
             h = self.hidden_states[:num_tokens]
             stream = torch.npu.current_stream().npu_stream
             input_ids = cast(torch.Tensor, input_ids)
+            # DeepSeek-V4.1 engram hook: on the eager (non-FULL) path, prepare the per-engram-layer
+            # lookup rows + token mask via the runnable's prepare_engram, then hand them to the xlite
+            # runtime so ForwardLayersMhcEngram can run the engram gate on each engram layer. The
+            # mask is shared across engram layers (a pure function of input_ids); rows are per-layer
+            # (distinct embedding tables). Non-engram models expose nothing and skip this.
+            engram_rows, engram_mask = self.adapter_xlite_model.prepare_engram_inputs(
+                self.npu_runnable, input_ids[:num_actual_tokens], positions[:num_actual_tokens],
+            )
+            if engram_rows:
+                self.xlite_rt.set_engram_inputs(rows_vec=engram_rows, mask=engram_mask)
             self.xlite_model.forward_v2(
                 rt=self.xlite_rt,
                 input=input_ids[:num_actual_tokens],
@@ -1381,6 +2183,7 @@ class XliteWrapper:
                 output=h,
                 curr_stream=stream,
             )
+
             return h[:num_actual_tokens]
 
         attn_metadata_router = AttnMetadataRouter(attn_metadata=attn_metadata, device="cpu")
