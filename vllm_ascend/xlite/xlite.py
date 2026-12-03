@@ -3026,18 +3026,8 @@ class XliteWrapper:
         )
         # The xlite token budget: batches with more tokens (max across DP ranks) are routed to the native runnable.
         self.max_tokens = xlite_config.max_m
-        # XLITE_POOL_MAX control leg: pools are raised for capacity, but the routing
-        # gate must stay at the decode-sized budget so routing is IDENTICAL to pure
-        # decode-only — only pool capacity differs vs the 48.71 baseline.
-        if os.environ.get("XLITE_POOL_MAX") and not self.full_mode:
-            _sched = vllm_config.scheduler_config
-            _gate = min(_sched.max_num_batched_tokens,
-                        _sched.max_num_seqs * (getattr(vllm_config.speculative_config,
-                                                      "num_speculative_tokens", 0) + 1))
-            self.max_tokens = _gate
-        # Sized by the pool budget (xlite_config.max_m), not the routing gate: pool-raised
-        # decode-only legs (XLITE_POOL_MAX) route MNT-sized forwards through xlite
-        # while the gate may stay at the decode-sized budget.
+        # Sized by the xlite token budget (xlite_config.max_m) so every forward routed
+        # through xlite fits the capture buffers.
         self.hidden_states = torch.empty(
             xlite_config.max_m, xlite_config.hidden_size, device=self.device, dtype=self.adapter_xlite_model.dtype
         )
