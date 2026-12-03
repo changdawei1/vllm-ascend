@@ -2301,6 +2301,13 @@ class DeepseekV41XliteModel(DeepseekV4XliteModel):
         xlite_config.index_topk = hf_config.index_topk
         _cand_topk_blocks = int(getattr(hf_config, "candidate_topk_blocks", 0))
         _cand_src = int(getattr(hf_config, "candidate_source_layer_id", -1))
+        # Debug escape hatch: XLITE_V41_CANDIDATE_OFF=1 forces the candidate
+        # pre-filter off (topk_blocks=0 -> source=-1 -> C++ mode 0 everywhere),
+        # e.g. to isolate the rest of the V4.1 path when the xlite runtime's
+        # candidate contract rejects this model's config (source mode requires
+        # candidate_topk_blocks <= index_topk, which 2048 > 512 violates).
+        if os.environ.get("XLITE_V41_CANDIDATE_OFF", "0") == "1":
+            _cand_topk_blocks = 0
         xlite_config.candidate_topk_blocks = _cand_topk_blocks
         xlite_config.candidate_block_size = int(getattr(hf_config, "candidate_block_size", 0))
         # When the candidate pre-filter is disabled (topk_blocks == 0) the C++
@@ -3335,7 +3342,10 @@ class XliteWrapper:
                 input=input_ids[:num_actual_tokens],
                 attn_meta=attn_meta_v2,
                 kv_cache=self.kv_caches,
-                freqs_cis=[self.freq_cis],
+                # CXA adapters expose a per-layer complex64 freqs_cis list
+                # (rope_cossin_cache, see _precompute_rope_cache); pass it through
+                # unwrapped — wrapping in [...] would nest it as list-of-list.
+                freqs_cis=self.freq_cis,
                 output=h,
                 curr_stream=stream,
             )
