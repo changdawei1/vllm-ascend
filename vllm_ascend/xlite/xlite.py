@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import os
 from abc import ABC, abstractmethod
@@ -25,7 +26,7 @@ from collections import defaultdict
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
-from functools import partial
+from functools import lru_cache, partial
 from typing import TYPE_CHECKING, Any, TypeAlias, cast
 
 import regex as re
@@ -84,6 +85,42 @@ XliteForwardResult: TypeAlias = torch.Tensor | IntermediateTensors | tuple[torch
 
 _architecture_strategy_map: dict[str, type[XliteModelBase]] = {}
 """Mapping from model architecture names in `config.json` to their corresponding xlite adapter classes."""
+
+
+@lru_cache(maxsize=8)
+def _raw_checkpoint_config(model_path: str) -> dict:
+    """Parsed ``config.json`` of the checkpoint at ``model_path`` (cached).
+
+    Returns an empty dict when the path is unreadable, so the field lookup
+    below degrades to a plain getattr-style fallback instead of failing.
+    """
+    try:
+        with open(os.path.join(model_path, "config.json")) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def _config_field(hf_config: PretrainedConfig, name: str, default: Any = None) -> Any:
+    """Config field lookup that survives transformers 5.19's typed schemas.
+
+    transformers 5.19 parses checkpoints through typed config classes and
+    drops top-level fields the class does not declare: the built-in
+    ``DeepseekV4Config`` does not carry DeepSeek-V4-Flash's project-private
+    ``compress_ratios``/``num_hash_layers``, so they never reach the parsed
+    object even though the checkpoint's ``config.json`` has them. When the
+    parsed config does not expose a field, read it from the checkpoint's own
+    ``config.json`` — the authoritative source the model ships with.
+    """
+    value = getattr(hf_config, name, None)
+    if value is not None:
+        return value
+    model_path = getattr(hf_config, "name_or_path", None)
+    if model_path:
+        raw = _raw_checkpoint_config(str(model_path))
+        if name in raw:
+            return raw[name]
+    return default
 
 
 class XliteModelBase(ABC):
@@ -1653,14 +1690,15 @@ class DeepseekV4XliteModel(DeepseekV3XliteModel):
         # V4 MoE: sqrtsoftplus scoring; hash routing for early layers.
         xlite_config.scoring_func = ScoringFuncSqrtsoftplus
         xlite_config.norm_topk_prob = True
-        xlite_config.n_hash_layers = hf_config.num_hash_layers
+        xlite_config.n_hash_layers = _config_field(hf_config, "num_hash_layers", 0)
 
         # CXA block sizes + per-layer compress ratios.
         xlite_config.block_sizes = list(self._cxa_block_sizes)
-        xlite_config.compress_ratios = list(hf_config.compress_ratios)
+        compress_ratios = _config_field(hf_config, "compress_ratios", [])
+        xlite_config.compress_ratios = list(compress_ratios)
         # Indexer lives on compress_ratio==4 layers. HF compress_ratios may carry a trailing
         # MTP-draft entry; trim to the decoder layer count.
-        xlite_config.index_c8_mask = [r == 4 for r in hf_config.compress_ratios][: xlite_config.n_layers]
+        xlite_config.index_c8_mask = [r == 4 for r in compress_ratios][: xlite_config.n_layers]
 
         # V4-specific scalar fields.
         xlite_config.o_groups = hf_config.o_groups
@@ -2240,12 +2278,12 @@ class DeepseekV41XliteModel(DeepseekV4XliteModel):
         # so default to 0 — tid2eid stays empty and model.cpp skips its size check.
         xlite_config.scoring_func = ScoringFuncSqrtsoftplus
         xlite_config.norm_topk_prob = True
-        xlite_config.n_hash_layers = getattr(hf_config, "num_hash_layers", 0)
+        xlite_config.n_hash_layers = _config_field(hf_config, "num_hash_layers", 0)
         xlite_config.n_dense_layers = 0
 
         # CXA block sizes + per-layer compress ratios (trim trailing MTP entries to n_layers).
         xlite_config.block_sizes = list(self._cxa_block_sizes)
-        compress_ratios = list(hf_config.compress_ratios)[: xlite_config.n_layers]
+        compress_ratios = list(_config_field(hf_config, "compress_ratios", []))[: xlite_config.n_layers]
         xlite_config.compress_ratios = compress_ratios
 
         # Role config: V4.1 is role-driven, not ratio-driven. kv_source owns the compressor +
