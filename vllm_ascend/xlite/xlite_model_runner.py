@@ -19,7 +19,7 @@
 """xlite model runner mixin and the MRV2 subclass for `vllm-ascend`"""
 
 from contextlib import AbstractContextManager, contextmanager
-from typing import Any
+from typing import Any, Callable
 
 import torch
 import torch.nn as nn
@@ -27,11 +27,13 @@ from vllm.logger import logger
 from vllm.v1.kv_cache_interface import KVCacheConfig
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.utils import is_hidden_state_cache_spec
+from vllm_ascend.worker.device_metadata import TargetDeviceMetadata
 from vllm_ascend.worker.v2.attn_utils import _get_layer_kv_cache_specs
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner as NPUModelRunnerV2
 from vllm_ascend.xlite.utils import _TensorRepr
-from vllm_ascend.xlite.xlite import XliteWrapper
+from vllm_ascend.xlite.xlite_embed import XliteWrapper
 
 
 def _hidden_state_cache_layers(kv_cache_config: KVCacheConfig) -> frozenset[str]:
@@ -39,6 +41,162 @@ def _hidden_state_cache_layers(kv_cache_config: KVCacheConfig) -> frozenset[str]
     return frozenset(
         name for name, spec in _get_layer_kv_cache_specs(kv_cache_config).items() if is_hidden_state_cache_spec(spec)
     )
+
+
+class _LightDSAEntry:
+    """xlite-owned per-layer surface entry for decode steps (light prepare).
+
+    The wrapper's req-view reads are pinned to four fields: block_table /
+    slot_mapping / num_actual_tokens / query_start_loc — all zero-copy aliases
+    of the common metadata.
+    ``req_metadata`` nests the entry itself, satisfying both surface
+    contracts: V4 (unwraps the nesting) and V4.1 (returns the entry).
+
+    Steady decode steps run on this entry; capture/FULL/rare native fallback
+    steps (DP imbalance) have the wrapper call ``_xlite_upgrade`` to lazily
+    run the full per-group build and replace it in place.
+    """
+
+    def __init__(self, common, shim, build_fn, kwargs):
+        self.block_table = common.block_table_tensor
+        self.slot_mapping = common.slot_mapping
+        self.num_actual_tokens = common.num_actual_tokens
+        self.query_start_loc = common.query_start_loc
+        self.req_metadata = None
+        self._shim = shim
+        self._build_fn = build_fn
+        self._kwargs = kwargs
+
+    def _xlite_upgrade(self) -> dict[str, Any]:
+        return self._shim.full_rebuild(self._build_fn, self._kwargs)
+
+
+class XliteLightDeviceMetadata(TargetDeviceMetadata):
+    """Shim taking over the ``model_state.device_metadata`` slot on A3 (no A5
+    packed cache).
+
+    The stock slot is None on A3, so prepare_attn goes straight to the full
+    ``build_attn_metadata`` (per-group eager derivation chain, ~200 ops per
+    step). This shim only overrides the :meth:`run_build` dispatch: steady
+    decode steps take the light construction — the common metadata is built by
+    **reusing the original code unchanged** (empty attn_groups skip the group
+    loop + the existing ``common_metadata_callback`` hook captures each slot's
+    common), and per-layer entries become 4-field alias objects;
+    capture/FULL/replay steps run the full
+    :meth:`TargetDeviceMetadata.run_build` unchanged. The executor / finish /
+    begin_forward machinery is all inherited.
+
+    Rejected alternatives (record): patching the builder instance (large
+    upstream signature drift surface) and a switch in attn_utils (external
+    file). This design = subclass + the official None slot + the existing
+    callback hook; zero changes to the rest of vllm-ascend.
+    """
+
+    def __init__(self, model_state):
+        super().__init__()
+        self._model_state = model_state
+        self.light_steps = 0
+
+    def run_build(self, build_fn: Callable[..., Any], **kwargs: Any) -> dict[str, Any]:
+        full_graph = bool(kwargs.get("full_graph_mode", False) or kwargs.get("for_cudagraph_capture", False))
+        if not full_graph and self._light_ok(kwargs):
+            return self._light_build(build_fn, **kwargs)
+        return super().run_build(build_fn, **kwargs)
+
+    def _light_ok(self, kwargs: dict[str, Any]) -> bool:
+        """Conservatively fall back to the full build on special paths: PCP/DCP/
+        replay or any model-specific extra fields."""
+        return (
+            kwargs.get("pcp_context") is None
+            and kwargs.get("dcp_local_seq_lens") is None
+            and kwargs.get("model_specific_attn_metadata") is None
+            and kwargs.get("replay_start") is None
+            and kwargs.get("seq_lens_np") is not None
+        )
+
+    def _light_build(self, build_fn: Callable[..., Any], **kwargs: Any) -> dict[str, Any]:
+        """Steady decode step: skip build_attn_metadata's per-group loop and
+        mirror each slot's common directly from kwargs (the attn_utils L514-556
+        construction — every field comes from kwargs), then assemble 4-field
+        alias entries. The per-group eager derivation chain no longer runs; the
+        decoder-replay side channel is filled here directly (prepare_attn's
+        callback used to do exactly this).
+
+        build_fn is NOT called: with empty attn_groups it would only compute
+        locals and return an empty dict — zero side effects.
+        capture/FULL/replay/PCP/DCP steps go through run_build's full path.
+        """
+        if self._failed:
+            raise RuntimeError("Metadata producer failed; recreate the target model state before retry")
+        if self.executor.submission_in_flight or self._tasks:
+            raise RuntimeError("Target metadata was not retired before rebuilding inputs")
+        num_reqs = kwargs["num_reqs"]
+        num_tokens = kwargs["num_tokens"]
+        num_actual_tokens = kwargs.get("num_actual_tokens") or num_tokens
+        num_input_tokens = kwargs.get("num_input_tokens") or num_tokens
+        seq_lens_np = kwargs["seq_lens_np"]
+        seq_lens_dev = kwargs["seq_lens"]
+        seq_lens_cpu = torch.from_numpy(seq_lens_np)[:num_reqs]
+        positions = kwargs.get("positions")
+        if positions is None:
+            # Mirror attn_utils L470-471 (zero-fill fallback when positions is absent)
+            positions = torch.zeros(num_tokens, dtype=torch.int64, device=seq_lens_dev.device)
+        real_groups = kwargs["attn_groups"]
+        metadata: dict[str, Any] = {}
+        replay_commons = self._model_state._decoder_replay_common_metadata
+        replay_commons.clear()
+        causal = kwargs.get("causal", True)
+        for i, groups in enumerate(real_groups):
+            if not groups:
+                continue  # stock L514-515: empty slot (resident/hot storage) has no consumer
+            common = AscendCommonAttentionMetadata(
+                query_start_loc=kwargs["query_start_loc_gpu"],
+                query_start_loc_cpu=kwargs["query_start_loc_cpu"],
+                seq_lens_cpu=seq_lens_cpu,
+                seq_lens_cpu_upper_bound=seq_lens_cpu,
+                seq_lens=seq_lens_dev[:num_reqs],
+                num_reqs=num_reqs,
+                num_actual_tokens=num_actual_tokens,
+                max_query_len=kwargs["max_query_len"],
+                block_table_tensor=kwargs["block_tables"][i],
+                slot_mapping=kwargs["slot_mappings"][i],
+                positions=positions,
+                attn_state=kwargs.get("attn_state"),
+                graph_pad_size=kwargs.get("graph_pad_size", -1),
+                num_input_tokens=num_input_tokens,
+                is_prefilling=kwargs["is_prefilling"],
+                max_seq_len=kwargs["max_seq_len"],
+                causal=causal if isinstance(causal, bool) else causal.get(i, True),
+                req_ids_tensor=kwargs.get("req_ids_tensor"),
+                token_to_req=kwargs.get("token_to_req"),
+                offload_dummy=kwargs.get("offload_dummy", False),
+                req_topk_buffer_slots=kwargs.get("req_topk_buffer_slots"),
+                req_topk_buffer_active=kwargs.get("req_topk_buffer_active"),
+                req_topk_buffer_stable_prefixes=kwargs.get("req_topk_buffer_stable_prefixes"),
+                copy_sfa_draft_index=kwargs.get("copy_sfa_draft_index"),
+                copy_sfa_restore_tails=kwargs.get("copy_sfa_restore_tails", False),
+            )
+            replay_commons[i] = common
+            entry = _LightDSAEntry(common, self, build_fn, kwargs)
+            entry.req_metadata = entry
+            for group in groups:
+                for name in group.layer_names:
+                    metadata[name] = entry
+        self.light_steps += 1
+        if self.light_steps == 1:
+            logger.warning(
+                "xlite light prepare: step=%d slots=%d entries=%d",
+                self.light_steps,
+                len(replay_commons),
+                len(metadata),
+            )
+        self.begin_forward()  # mirror the tail of base run_build (zero tasks on this path → no-op)
+        return metadata
+
+    def full_rebuild(self, build_fn: Callable[..., Any], kwargs: dict[str, Any]) -> dict[str, Any]:
+        """Lazy full build for rare native fallback steps (the wrapper calls in
+        via ``_xlite_upgrade``)."""
+        return super().run_build(build_fn, **kwargs)
 
 
 class XliteModelRunnerMixin:
@@ -193,3 +351,14 @@ class XliteModelRunnerV2(XliteModelRunnerMixin, NPUModelRunnerV2):  # type: igno
             kv_caches = flat_caches
         logger.info_once("xlite: registering kv caches to runner model: %s", _TensorRepr(flat_caches, max_it=None))
         self.runner_model.register_kv_caches(kv_caches)
+        # Light prepare: on A3 super() leaves device_metadata None (no A5
+        # packed cache), so prepare_attn goes straight to the full
+        # build_attn_metadata. Install the shim subclass over that slot (the
+        # official None → replaceable hook point): steady decode steps build
+        # only the common + alias entries (the per-group eager derivation
+        # chain, ~200 ops/step, no longer runs); capture/FULL/native-fallback
+        # steps take the full path via run_build's dispatch. Installed on the
+        # main model_state only — profiling's throwaway state stays None
+        # (straight to the full build; profiling bypasses xlite anyway).
+        if self.model_state.device_metadata is None:
+            self.model_state.device_metadata = XliteLightDeviceMetadata(self.model_state)
