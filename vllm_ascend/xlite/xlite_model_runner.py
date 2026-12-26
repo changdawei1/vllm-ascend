@@ -92,39 +92,70 @@ class XliteLightDeviceMetadata(TargetDeviceMetadata):
     callback hook; zero changes to the rest of vllm-ascend.
     """
 
-    def __init__(self, model_state):
+    def __init__(self, model_state, runner: "XliteModelRunner | None" = None):
         super().__init__()
         self._model_state = model_state
+        # Backref used only for the runner_enabled dispatch gate: builds made
+        # while the native model is the active forward backend (wrapper
+        # bypassed) must never take the light path.
+        self._runner = runner
         self.light_steps = 0
 
     def run_build(self, build_fn: Callable[..., Any], **kwargs: Any) -> dict[str, Any]:
-        # Workaround: vllm 0.35's scheduler-realistic kernel warmup (warmup.py
-        # warmup_kernels) drives native-model forwards through the normal
-        # execute_model path with batches indistinguishable from real steps —
-        # no dummy flag, no capture flag, no wrapper involvement. The native
-        # attention layers read derived per-layer fields (dsa_v41 rope consumes
-        # cos/sin tables) that only the full per-group build produces, so the
-        # 4-field light alias entries cannot serve any build whose consumer is
-        # not the wrapper's xlite path. Light prepare stays disabled until
-        # warmup steps become distinguishable at the build site.
-        # TODO(xlite): re-enable light prepare once vllm marks warmup scheduler
-        # outputs (or an equivalent signal reaches run_build kwargs); the
-        # _light_ok/_light_build machinery below is kept for that re-enable.
+        # Light prepare serves only steps whose metadata consumer is the xlite
+        # wrapper: the alias entries pin four req-view fields and drop the
+        # derived per-layer state (dsa_v41 rope cos/sin tables) that the native
+        # model reads. Consumer-based dispatch:
+        # - steady serving steps: the wrapper consumes -> light build;
+        # - capture/FULL/replay, PCP/DCP, dummy/idle builds and the vllm 0.35
+        #   scheduler-realistic warmup -> full build via
+        #   ``TargetDeviceMetadata.run_build``.
+        # The warmup signal is the current step's request ids, stashed by
+        # ``XliteModelRunner.prepare_inputs``: vllm warmup.py builds its
+        # synthetic requests with fixed "_warmup" req_id substrings
+        # (_v2_mixed_warmup / _context_warmup_ / _step5_dsa_warmup), unlike
+        # serving ids (req_<i>_<random_uuid>). TODO(xlite): prefer an explicit
+        # upstream "this is a warmup step" marker over the req_id substring
+        # once vllm provides one.
+        full_graph = bool(kwargs.get("full_graph_mode", False) or kwargs.get("for_cudagraph_capture", False))
+        runner = self._runner
+        if (
+            not full_graph
+            and runner is not None
+            and runner.runner_enabled
+            and self._light_ok(kwargs)
+        ):
+            return self._light_build(build_fn, **kwargs)
         return super().run_build(build_fn, **kwargs)
+
+    def _is_warmup_build(self) -> bool:
+        """True when the current step's scheduled requests carry vllm's warmup
+        req_id markers (see :meth:`run_build`). Missing ids keep the light path."""
+        runner = self._runner
+        req_ids = getattr(runner, "_xlite_step_req_ids", None) if runner is not None else None
+        if not req_ids:
+            return False
+        return any("_warmup" in str(req_id) for req_id in req_ids)
 
     def _light_ok(self, kwargs: dict[str, Any]) -> bool:
         """Conservatively fall back to the full build on special paths: PCP/DCP/
-        replay, any model-specific extra fields, or dummy batches."""
+        replay, any model-specific extra fields, dummy batches, or warmup."""
         return (
             kwargs.get("pcp_context") is None
             and kwargs.get("dcp_local_seq_lens") is None
             and kwargs.get("model_specific_attn_metadata") is None
             and kwargs.get("replay_start") is None
             and kwargs.get("seq_lens_np") is not None
-            # Dummy/warmup/idle builds bypass the wrapper and run the native model,
+            # Dummy builds bypass the wrapper and run the native model,
             # whose attention layers (dsa_v41 rope) read derived per-layer fields
             # (cos/sin tables) that only the full per-group build produces.
             and not kwargs.get("offload_dummy", False)
+            # vllm 0.35 scheduler-realistic warmup steps are indistinguishable
+            # from real serving steps except for their synthetic req_id markers
+            # (see :meth:`run_build`); their consumer is the native model, so
+            # they must take the full build. A client-supplied id containing
+            # "_warmup" only costs one full build, never correctness.
+            and not self._is_warmup_build()
         )
 
     def _light_build(self, build_fn: Callable[..., Any], **kwargs: Any) -> dict[str, Any]:
@@ -221,6 +252,10 @@ class XliteModelRunnerMixin:
     """The xlite model forward backend; consistent with :data:`runner_cls`."""
     _runner_enabled: bool = False
     """If :data:`runner_model` is the current model forward backend; otherwise, :data:`fallback_model`."""
+    _xlite_step_req_ids: list[str] | None = None
+    """Host-side request ids of the current step's batch, refreshed by
+    :meth:`XliteModelRunner.prepare_inputs`; read by the light-prepare warmup
+    dispatch (no device sync)."""
     # Provided by the concrete runner base.
     kv_caches: list[torch.Tensor]
     device: torch.device
@@ -315,6 +350,19 @@ class XliteModelRunner(XliteModelRunnerMixin, NPUModelRunner):  # type: ignore[m
         """
         return self.decode_query_len
 
+    def prepare_inputs(self, *args: Any, **kwargs: Any) -> Any:
+        """Refresh the per-step request-id stash for the light-prepare dispatch.
+
+        vllm's scheduler-realistic warmup (warmup.py ``warmup_kernels``) marks
+        its synthetic requests with fixed "_warmup" req_id substrings, unlike
+        serving ids (req_<i>_<random_uuid>). ``XliteLightDeviceMetadata.run_build``
+        reads this stash later in the same execute_model to route warmup steps
+        (whose metadata consumer is the native model) to the full build.
+        """
+        input_batch = super().prepare_inputs(*args, **kwargs)
+        self._xlite_step_req_ids = getattr(input_batch, "req_ids", None)
+        return input_batch
+
     def get_model(self) -> nn.Module:
         """Returns the unwrapper fallback model. See :meth:`NPUModelRunner.get_model` for details."""
         with self._bypass_xlite_wrapper():
@@ -387,4 +435,4 @@ class XliteModelRunner(XliteModelRunnerMixin, NPUModelRunner):  # type: ignore[m
             self.model_state.device_metadata is None
             and self.vllm_config.model_config.architecture == "DeepseekV41ForCausalLM"
         ):
-            self.model_state.device_metadata = XliteLightDeviceMetadata(self.model_state)
+            self.model_state.device_metadata = XliteLightDeviceMetadata(self.model_state, runner=self)
