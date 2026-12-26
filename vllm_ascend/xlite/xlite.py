@@ -2108,8 +2108,14 @@ class DeepseekV4XliteModel(Glm4MoeXliteModel):
         # The DSA req metadata carries the per-rank request count; its real token
         # count is query_start_loc's cumulative value at that boundary (main's
         # class no longer carries the dynamic num_actual_tokens attribute the
-        # base's builder used to attach).
-        num_actual_tokens = int(swa_req.query_start_loc[swa_req.num_actual_reqs])
+        # base's builder used to attach). The light-prepare alias entries are the
+        # mirror image: they pin num_actual_tokens (from the common metadata)
+        # but not num_actual_reqs, so accept whichever surface the entry has —
+        # both values equal the group's real (non-padded) token count.
+        if getattr(swa_req, "num_actual_reqs", None) is not None:
+            num_actual_tokens = int(swa_req.query_start_loc[swa_req.num_actual_reqs])
+        else:
+            num_actual_tokens = int(swa_req.num_actual_tokens)
         # num_tokens is DP-padded (max across ranks); the DSA metadata counts this rank's
         # real tokens. Never larger — slicing below relies on it.
         if num_actual_tokens > num_tokens:
