@@ -85,6 +85,7 @@ if TYPE_CHECKING:
     from vllm_ascend.xlite.xlite_model_runner import XliteModelRunner
 
 
+KVCacheInput: TypeAlias = list[torch.Tensor] | dict[str, Any]
 XliteForwardResult: TypeAlias = torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]
 XliteLayerCaches: TypeAlias = Mapping[int, Mapping[str, Any]]
 """Per-layer runner cache views, keyed by layer index then cache name (see
@@ -204,6 +205,8 @@ class XliteModelBase(ABC):
     _decoder_layer_mlp_module: str = "mlp"
     """The module name used to identify MLP modules (including MoE) in the decoder layers (nn.Module) of the runnable
     model: e.g., in `Glm4MoeForCausalLM`, the MLP modules need to be accessed via `.model.layers[i].mlp`, thus `mlp`."""
+    _structured_kv_cache: bool = False
+    """Whether this adapter consumes structured per-layer KV cache views."""
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         """Automatically register subclasses in the architecture strategy map."""
@@ -821,6 +824,7 @@ class HybridXliteBase(StandardXliteModel):
     """
 
     _supported_architectures: Sequence[str] | str = []  # abstract base: not a concrete adapter
+    _structured_kv_cache = True
     _kda_attn_module: str = "self_attn"
     """Module name of the KDA (linear-attention) module inside the decoder layer (`linear_attn` in Qwen3.5)."""
     _kda_layer_type: str = "linear_attention"
@@ -1735,7 +1739,7 @@ class DeepseekV4XliteModel(Glm4MoeXliteModel):
 
         if self.quantization:
             # The base probed the (empty) MHA slot before the CXA projections were bound.
-            xlite_config.quant_attn_weight_nz = self.probe_nz(xlite_model.attn_wkv)
+            xlite_config.quant_attn_weight_nz = WeightUtils.probe_nz(xlite_model.attn_wkv)
             xlite_config.quant_attn_weight_transpose = True
 
         self._bind_engram(layers, model_prefix)
@@ -2101,7 +2105,11 @@ class DeepseekV4XliteModel(Glm4MoeXliteModel):
                 f"surface keys: {sorted(attn_metadata)[:30]}"
             )
         swa_req = resolve(src, "swa")
-        num_actual_tokens = int(swa_req.num_actual_tokens)
+        # The DSA req metadata carries the per-rank request count; its real token
+        # count is query_start_loc's cumulative value at that boundary (main's
+        # class no longer carries the dynamic num_actual_tokens attribute the
+        # base's builder used to attach).
+        num_actual_tokens = int(swa_req.query_start_loc[swa_req.num_actual_reqs])
         # num_tokens is DP-padded (max across ranks); the DSA metadata counts this rank's
         # real tokens. Never larger — slicing below relies on it.
         if num_actual_tokens > num_tokens:
@@ -2940,16 +2948,25 @@ class XliteWrapper:
         except Exception as e:  # runnable may raise various exceptions
             raise AttributeError(f"{self.__class__.__name__} object has no attribute {key}") from e
 
-    def register_kv_caches(self, kv_caches: XliteLayerCaches) -> None:
+    def register_kv_caches(self, kv_caches: XliteLayerCaches | list[Any]) -> None:
         """Register KV cache references used by xlite runtime.
 
-        Args:
-            kv_caches: Per-layer cache views keyed by layer index, then cache name.
+        Mapping form: per-layer cache views keyed by layer index, then cache name (the
+        runner contract of the mainline adapters). Flat-list form: what the DeepSeek
+        V4/V4.1 adapters receive; they rebuild their CXA tuples from their own cache
+        layers and ignore the views themselves.
         """
-        if not isinstance(kv_caches, Mapping):
-            raise TypeError("xlite: adapters register caches from the runner's per-layer name-keyed views")
+        # The flat-list form is the DeepSeek V4/V4.1 adapter contract; everything else
+        # must be the name-keyed mapping.
+        if not isinstance(kv_caches, Mapping | list):
+            raise TypeError("xlite: adapters register caches from the runner's per-layer name-keyed views or a flat per-layer list")
         self.kv_caches = self.adapter_xlite_model.extract_kv_cache(kv_caches)
         logger.info_once("xlite: registered kv caches: %s", _TensorRepr(self.kv_caches, max_it=None))
+
+    @property
+    def structured_kv_cache(self) -> bool:
+        """Whether the active adapter consumes structured per-layer cache views."""
+        return self.adapter_xlite_model._structured_kv_cache
 
     @contextmanager
     def dummy_batch(self) -> Generator[None, None, None]:

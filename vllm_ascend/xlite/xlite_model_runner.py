@@ -98,20 +98,33 @@ class XliteLightDeviceMetadata(TargetDeviceMetadata):
         self.light_steps = 0
 
     def run_build(self, build_fn: Callable[..., Any], **kwargs: Any) -> dict[str, Any]:
-        full_graph = bool(kwargs.get("full_graph_mode", False) or kwargs.get("for_cudagraph_capture", False))
-        if not full_graph and self._light_ok(kwargs):
-            return self._light_build(build_fn, **kwargs)
+        # Workaround: vllm 0.35's scheduler-realistic kernel warmup (warmup.py
+        # warmup_kernels) drives native-model forwards through the normal
+        # execute_model path with batches indistinguishable from real steps —
+        # no dummy flag, no capture flag, no wrapper involvement. The native
+        # attention layers read derived per-layer fields (dsa_v41 rope consumes
+        # cos/sin tables) that only the full per-group build produces, so the
+        # 4-field light alias entries cannot serve any build whose consumer is
+        # not the wrapper's xlite path. Light prepare stays disabled until
+        # warmup steps become distinguishable at the build site.
+        # TODO(xlite): re-enable light prepare once vllm marks warmup scheduler
+        # outputs (or an equivalent signal reaches run_build kwargs); the
+        # _light_ok/_light_build machinery below is kept for that re-enable.
         return super().run_build(build_fn, **kwargs)
 
     def _light_ok(self, kwargs: dict[str, Any]) -> bool:
         """Conservatively fall back to the full build on special paths: PCP/DCP/
-        replay or any model-specific extra fields."""
+        replay, any model-specific extra fields, or dummy batches."""
         return (
             kwargs.get("pcp_context") is None
             and kwargs.get("dcp_local_seq_lens") is None
             and kwargs.get("model_specific_attn_metadata") is None
             and kwargs.get("replay_start") is None
             and kwargs.get("seq_lens_np") is not None
+            # Dummy/warmup/idle builds bypass the wrapper and run the native model,
+            # whose attention layers (dsa_v41 rope) read derived per-layer fields
+            # (cos/sin tables) that only the full per-group build produces.
+            and not kwargs.get("offload_dummy", False)
         )
 
     def _light_build(self, build_fn: Callable[..., Any], **kwargs: Any) -> dict[str, Any]:
@@ -360,5 +373,18 @@ class XliteModelRunner(XliteModelRunnerMixin, NPUModelRunner):  # type: ignore[m
         # steps take the full path via run_build's dispatch. Installed on the
         # main model_state only — profiling's throwaway state stays None
         # (straight to the full build; profiling bypasses xlite anyway).
-        if self.model_state.device_metadata is None:
+        # The shim only fits attention stacks whose providers defer metadata
+        # producers (dsa_v41 defers unconditionally, so V4.1's submit/wait pair).
+        # V4's dsa_v1 stack has no deferring provider (the indexer defers only
+        # under DCP sharding), so an attached executor would never submit and
+        # dsa_v1's unconditional wait_for_device_metadata would raise. Leave the
+        # slot None for those architectures: prepare_attn builds the metadata
+        # inline, exactly like the native path.
+        # TODO(xlite): install the shim for V4 too once its attention stack
+        # gains a deferring metadata provider (or dsa_v1 gates the wait on
+        # executor presence).
+        if (
+            self.model_state.device_metadata is None
+            and self.vllm_config.model_config.architecture == "DeepseekV41ForCausalLM"
+        ):
             self.model_state.device_metadata = XliteLightDeviceMetadata(self.model_state)
