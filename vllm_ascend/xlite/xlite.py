@@ -2207,7 +2207,15 @@ class DeepseekV4XliteModel(Glm4MoeXliteModel):
         # but not num_actual_reqs, so accept whichever surface the entry has —
         # both values equal the group's real (non-padded) token count.
         if getattr(swa_req, "num_actual_reqs", None) is not None:
-            num_actual_tokens = int(swa_req.query_start_loc[swa_req.num_actual_reqs])
+            # 12-28: read the boundary from the CPU twin, not the device tensor.
+            # The device read is a stream-ordered D2H sitting behind the previous
+            # step's post-forward chain (sampler -> post_update -> pos kernel),
+            # so it pinned the whole wrapper build (including the
+            # _cxa_step_meta_kernel dispatch) to the forward's device completion
+            # and stretched every decode step by the wrapper's host build time.
+            # The twin is built from the same host numpy the device buffer's H2D
+            # came from (_request_meta below already relies on it).
+            num_actual_tokens = int(common.query_start_loc_cpu[swa_req.num_actual_reqs])
         else:
             num_actual_tokens = int(swa_req.num_actual_tokens)
         # num_tokens is DP-padded (max across ranks); the DSA metadata counts this rank's
