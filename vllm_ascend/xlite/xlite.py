@@ -37,6 +37,7 @@ from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 from vllm.sequence import IntermediateTensors
 from vllm.triton_utils import tl, triton
+from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.kv_cache_interface import MambaSpec, MLAAttentionSpec
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import get_eagle3_aux_layers_from_config
 from xlite._C import (
@@ -226,6 +227,176 @@ def _flatten_swa_slots_kernel(sm_ptr, out_ptr, sm_stride, n, bs, BLOCK: tl.const
     boff = tl.load(sm_ptr + offs * sm_stride + 1, mask=mask, other=0)
     slot = tl.where(bidx >= 0, bidx * bs + boff, bidx)
     tl.store(out_ptr + offs, slot.to(out_ptr.dtype.element_ty), mask=mask)
+
+
+_SWA_FLAT_CAP = 16
+"""Max swa slot buffers per batched flatten launch; beyond the cap the batcher
+takes the per-buffer path."""
+
+_SWA_FLAT_ARENA_RING = 3
+"""Flattened-slot arena generations. With the host pipeline building ahead of
+the device, generation ``g`` is read by forward ``g`` and only rewritten by
+build ``g + ring``; that build's host turn cannot start before forward ``g``
+completed (its gate waits on the next unit's enqueue, which waits on the
+post-forward chain). ``ring`` must stay >= the engine's async_scheduling_depth
+(batches in flight) + 1; raise it together with that depth."""
+
+_SWA_FLAT_BLOCK = 1024
+"""Rows per program in the batched swa flatten kernel."""
+
+
+@triton.jit
+def _flatten_swa_slots_batched_kernel(
+    dst_ptr, meta_ptr,
+    src0, src1, src2, src3, src4, src5, src6, src7,
+    src8, src9, src10, src11, src12, src13, src14, src15,
+    N_CAP: tl.constexpr, BLOCK: tl.constexpr,
+):
+    """One launch flattens every registered [n, 2] swa slot buffer into the arena.
+
+    ``meta`` rows are (dst_offset, n, swa_bs) per buffer; slots beyond the live
+    count carry n == 0 so their iteration is fully masked (their ``src_i`` is a
+    valid dummy the masked loads never touch). grid = (cdiv(max_n, BLOCK),);
+    per buffer the semantics match :func:`_flatten_swa_slots_kernel` on a
+    contiguous [n, 2] input.
+    """
+    # ``i`` is a constexpr inside static_range, so the tuple index below is
+    # resolved at trace time and binds the pointer exactly like an unrolled
+    # if-chain would, without spelling one out.
+    _srcs = (src0, src1, src2, src3, src4, src5, src6, src7,
+             src8, src9, src10, src11, src12, src13, src14, src15)
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    for i in tl.static_range(N_CAP):
+        off = tl.load(meta_ptr + i * 3 + 0)
+        n = tl.load(meta_ptr + i * 3 + 1)
+        bs = tl.load(meta_ptr + i * 3 + 2)
+        mask = offs < n
+        src_ptr = _srcs[i]
+        bidx = tl.load(src_ptr + offs * 2, mask=mask, other=0)
+        boff = tl.load(src_ptr + offs * 2 + 1, mask=mask, other=0)
+        slot = tl.where(bidx >= 0, bidx * bs + boff, bidx)
+        tl.store(dst_ptr + off + offs, slot.to(dst_ptr.dtype.element_ty), mask=mask)
+
+
+class _SwaSlotBatcher:
+    """Per-step swa slot flattener issuing ONE batched launch in ``flush`` (12-28).
+
+    Replaces the former per-buffer closure of :meth:`_make_swa_sm_flattener`:
+    the row walk registers each first-touch swa slot buffer and hands out an
+    arena view immediately; ``flush`` (run once the row expansion is complete)
+    issues a single kernel flattening every registered buffer into the
+    generation-ringed arena. The per-step memo semantics are unchanged — keyed
+    on buffer identity ``(data_ptr, numel, block_size)`` and rebuilt every
+    step, because vllm rewrites the slot-mapping inputs in place.
+
+    The arena ring is the correctness anchor for the leading host pipeline:
+    generation ``g`` is read by forward ``g`` on the device and only rewritten
+    by build ``g + ring``; that build's host turn cannot start before forward
+    ``g`` completed (its gate waits on the next unit's enqueue, which waits on
+    the post-forward chain). ``ring`` must stay >= the engine's
+    ``async_scheduling_depth`` (batches in flight) + 1; raise it together with
+    that depth.
+
+    Buffers missing the batched path's preconditions (int32, contiguous,
+    non-empty, under the cap, arena capacity) flatten per-buffer exactly as
+    before, so any unexpected surface degrades to the per-buffer behavior
+    instead of failing the build. Instance lifetime is one build (created and
+    dropped per step); the arena ring and its size bookkeeping live on the
+    model for the process lifetime.
+    """
+
+    def __init__(self, model: "DeepseekV4XliteModel", num_actual_tokens: int) -> None:
+        self._model = model
+        self._num_actual_tokens = num_actual_tokens
+        self._fallback = model._cxa_sm_fallback(num_actual_tokens)
+        self._default_bs = model._cxa_block_sizes[4]
+        self._cache: dict[Any, torch.Tensor] = {}
+        # (src buffer, swa_bs, arena offset, rows) per registered buffer
+        self._pending: list[tuple[torch.Tensor, int, int, int]] = []
+        self._total = 0
+        gen = (getattr(model, "_cxa_swa_flat_gen", -1) + 1) % _SWA_FLAT_ARENA_RING
+        model._cxa_swa_flat_gen = gen
+        self._gen = gen
+        arenas = getattr(model, "_cxa_swa_arenas", None)
+        if arenas is None:
+            arenas = model._cxa_swa_arenas = [None] * _SWA_FLAT_ARENA_RING
+        need = getattr(model, "_cxa_swa_arena_need", 0)
+        cur = arenas[gen]
+        if need and (cur is None or cur.numel() < need):
+            arenas[gen] = torch.empty(need, dtype=torch.int32, device=model.device)
+        self._arena: torch.Tensor | None = arenas[gen]
+
+    def __call__(self, req: Any) -> torch.Tensor:
+        sm = req.slot_mapping
+        if sm is None:
+            return self._fallback
+        swa_bs = self._default_bs
+        if sm.ndim == 2:
+            swa_bs = int(getattr(req, "storage_block_size", 0) or self._default_bs)
+        key = (sm.data_ptr(), sm.numel(), swa_bs)
+        hit = self._cache.get(key)
+        if hit is not None:
+            return hit
+        if sm.ndim != 2:
+            out = sm.reshape(-1)[: self._num_actual_tokens]
+            self._cache[key] = out
+            return out
+        if (
+            sm.numel() == 0
+            or sm.dtype is not torch.int32
+            or not sm.is_contiguous()
+            or len(self._pending) >= _SWA_FLAT_CAP
+        ):
+            # Off the batched path: per-buffer launch, unchanged from 12-17.
+            out = self._model._flatten_swa_slots(sm, swa_bs)[: self._num_actual_tokens]
+            self._cache[key] = out
+            return out
+        n = sm.shape[0]
+        if self._arena is None:
+            # First batched buffer this generation: size for the steady buffer
+            # set (rows are near-uniform across buffers); a real overflow takes
+            # the per-buffer path and records the requirement so the next build
+            # reusing this generation allocates it.
+            guess = max(n * _SWA_FLAT_CAP, 65536)
+            self._arena = self._model._cxa_swa_arenas[self._gen] = torch.empty(
+                guess, dtype=torch.int32, device=self._model.device
+            )
+        if self._total + n > self._arena.numel():
+            # Cannot grow mid-step: handed-out views pin this generation's
+            # tensor. Per-buffer path now, bigger arena next generation.
+            need = max(getattr(self._model, "_cxa_swa_arena_need", 0), self._total + n)
+            self._model._cxa_swa_arena_need = need
+            out = self._model._flatten_swa_slots(sm, swa_bs)[: self._num_actual_tokens]
+            self._cache[key] = out
+            return out
+        dst_off = self._total
+        self._total += n
+        self._pending.append((sm, swa_bs, dst_off, n))
+        out = self._arena[dst_off:dst_off + n][: self._num_actual_tokens]
+        self._cache[key] = out
+        return out
+
+    def flush(self) -> None:
+        """Issue the single batched flatten launch for everything registered."""
+        pending = self._pending
+        if not pending or self._arena is None:
+            return
+        self._pending = []
+        model = self._model
+        cnt = len(pending)
+        max_n = max(entry[3] for entry in pending)
+        table_cpu = torch.zeros((_SWA_FLAT_CAP, 3), dtype=torch.int32)
+        for i, (sm, swa_bs, off, n) in enumerate(pending):
+            table_cpu[i, 0] = off
+            table_cpu[i, 1] = n
+            table_cpu[i, 2] = swa_bs
+        table = async_tensor_h2d(table_cpu.numpy(), device=model.device, dtype=torch.int32)
+        srcs = [entry[0] for entry in pending]
+        srcs += [self._arena] * (_SWA_FLAT_CAP - cnt)
+        _flatten_swa_slots_batched_kernel[(triton.cdiv(max_n, _SWA_FLAT_BLOCK),)](
+            self._arena, table, *srcs, N_CAP=_SWA_FLAT_CAP, BLOCK=_SWA_FLAT_BLOCK,
+        )
 
 
 @triton.jit
@@ -1989,45 +2160,21 @@ class DeepseekV4XliteModel(Glm4MoeXliteModel):
         meta.lens_cpu = torch.diff(common.query_start_loc_cpu[:qsl_len])[:num_reqs].tolist()
         return meta, num_reqs
 
-    def _make_swa_sm_flattener(self, num_actual_tokens: int) -> Callable[[Any], torch.Tensor]:
+    def _make_swa_sm_flattener(self, num_actual_tokens: int) -> _SwaSlotBatcher:
         """Flatten vllm's swa 2-D [block, offset] slot mapping to 1-D physical slots.
 
-        Padding pairs keep the -1 sentinel (block 0 may hold real KV); an absent
-        mapping falls back to zeros. Every layer in one attention group shares the
-        same slot-mapping buffer, and V4.1's uniform sliding window puts all layers
-        in one group, so identical (data_ptr, numel, block_size) keys repeat ~44x
-        per step — memoize on buffer identity within the step. The flattener (and
-        its cache) are rebuilt every step; vllm rewrites the buffer in place across
-        steps, so a cache that outlived the step would return stale slots.
-
-        12-17: the per-buffer flatten is one triton launch. The former
-        ``torch.where(bidx >= 0, bidx*bs + boff, bidx)`` chain ran 10 unique
-        buffers/step × 4 aclnn dispatches (GeScalar/Muls/Add/SWhere — the
-        ×10 chains in the between-steps profile span); one kernel per buffer
-        cuts ~30 host launches/step from the metadata build region.
+        Returns the per-step batcher (see :class:`_SwaSlotBatcher`). 12-17
+        collapsed each buffer's 4-dispatch aclnn chain (GeScalar/Muls/Add/
+        SWhere — 10 unique buffers/step) into one triton launch per buffer;
+        12-28 collects those per-buffer launches and issues ONE batched kernel
+        in ``flush``. With the host pipeline building ahead of the device,
+        every launch the caller no longer issues is launch-path contention the
+        fwd thread no longer sees. Outputs are views of a generation-ringed
+        arena; the batcher (and its memo) are rebuilt every step — vllm
+        rewrites the buffers in place across steps, so a cache that outlived
+        the step would return stale slots.
         """
-        sm_fallback = self._cxa_sm_fallback(num_actual_tokens)
-        swa_bs_default = self._cxa_block_sizes[4]
-        cache: dict = {}
-
-        def _flatten(req: Any) -> torch.Tensor:
-            sm = req.slot_mapping
-            if sm is None:
-                return sm_fallback
-            swa_bs = swa_bs_default
-            if sm.ndim == 2:
-                swa_bs = int(getattr(req, "storage_block_size", 0) or swa_bs_default)
-            key = (sm.data_ptr(), sm.numel(), swa_bs)
-            hit = cache.get(key)
-            if hit is not None:
-                return hit
-            if sm.ndim == 2:
-                sm = self._flatten_swa_slots(sm, swa_bs)
-            out = sm.reshape(-1)[:num_actual_tokens]
-            cache[key] = out
-            return out
-
-        return _flatten
+        return _SwaSlotBatcher(self, num_actual_tokens)
 
     def _cxa_sm_fallback(self, num_actual_tokens: int) -> torch.Tensor:
         """Persistent all-zero slot fallback, sliced per step (never written)."""
@@ -2354,7 +2501,9 @@ class DeepseekV4XliteModel(Glm4MoeXliteModel):
                 sm = list(sm)
                 bt[4], sm[4] = _swa_row(i)
             _expanded.append((bt, sm))
-        # Flat default = the source layer's row.
+        # Flat default = the source layer's row. One batched launch now
+        # flattens every swa slot buffer registered during the walk.
+        flatten_swa.flush()
         meta.block_tables, meta.slot_mapping = rows[src]
         meta.block_tables_per_layer = [bt for bt, _ in _expanded]
         meta.slot_mapping_per_layer = [sm for _, sm in _expanded]
