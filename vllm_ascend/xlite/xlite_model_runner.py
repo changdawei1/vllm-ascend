@@ -455,12 +455,14 @@ class XliteModelRunner(XliteModelRunnerMixin, NPUModelRunner):  # type: ignore[m
         # TODO(xlite): install the shim for V4 too once its attention stack
         # gains a deferring metadata provider (or dsa_v1 gates the wait on
         # executor presence).
-        # TEMP-REMOVED (light-prepare decommission, phase 1): the shim is no
-        # longer installed; ``device_metadata`` stays None so every step takes
-        # the stock full build_attn_metadata. The class below is kept as inert
-        # dead code until the decommission is validated.
-        # if (
-        #     self.model_state.device_metadata is None
-        #     and self.vllm_config.model_config.architecture == "DeepseekV41ForCausalLM"
-        # ):
-        #     self.model_state.device_metadata = XliteLightDeviceMetadata(self.model_state, runner=self)
+        # 12-28: re-installed (decommission phase 1 reverted by user decision) —
+        # the wrapper CXA build consumes the 4-field alias entries directly, so
+        # the stock full build's per-group eager derivation chain (~200 ops/step)
+        # was pure waste for wrapper-consumed steps and its host occupancy ate
+        # the step margin (the post-D2H-fix jitter). The 12-17-era "light device
+        # meta" behavior is exactly this shim active.
+        if (
+            self.model_state.device_metadata is None
+            and self.vllm_config.model_config.architecture == "DeepseekV41ForCausalLM"
+        ):
+            self.model_state.device_metadata = XliteLightDeviceMetadata(self.model_state, runner=self)

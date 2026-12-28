@@ -3566,11 +3566,11 @@ class XliteWrapper:
                     num_tokens,
                     self.max_tokens,
                 )
-            # TEMP-REMOVED (light-prepare decommission, phase 1): with the shim
-            # uninstalled every step already runs the full build, so surface
-            # entries never carry alias objects; _upgrade_light_surface would be
-            # a no-op. The method is kept until the decommission is validated.
-            # self._upgrade_light_surface(forward_context.attn_metadata)
+            # 12-28: restored with the light-prepare shim (decommission phase 1
+            # reverted). Native fallback steps receive alias entries from the
+            # light build; the native model reads the derived per-group fields,
+            # so lazily run the skipped full build before falling back.
+            self._upgrade_light_surface(forward_context.attn_metadata)
             # Native fallback steps carry EP/TP collectives too, so they must count toward
             # the cross-rank forward gate (XLITE_FWD_DP_GATE): without this, the two DP
             # groups' communicator op sequences diverge whenever one group falls back to a
