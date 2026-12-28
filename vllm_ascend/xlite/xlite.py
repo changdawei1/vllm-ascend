@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import math
 import os
+import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
@@ -90,6 +91,92 @@ XliteForwardResult: TypeAlias = torch.Tensor | IntermediateTensors | tuple[torch
 XliteLayerCaches: TypeAlias = Mapping[int, Mapping[str, Any]]
 """Per-layer runner cache views, keyed by layer index then cache name (see
 :meth:`XliteModelRunner._xlite_kv_caches` for how the runner builds it)."""
+
+
+# ----- Safe NPU event destruction under the forward-thread deep pipeline -----
+#
+# ``torch.npu.Stream.wait_stream()`` records a fresh temporary event, and the
+# event object dies as soon as the statement returns. With XLITE_FORWARD_THREAD
+# the caller stream runs hundreds of tasks deep (the ~1k-task per-unit launch
+# bursts), so the record can still be device-pending when the interpreter
+# finalizes the object and aclrtDestroyEvent lands. Destroying a pending event
+# corrupts CANN's event state machine: the record completes with nowhere to
+# land and the queued wait polls a dead RECORDING state forever — the engram
+# offload stream wedged at EVENT_WAIT while its record had already completed
+# on the caller stream (runs 9c/9d/9g), and every rank then froze behind the
+# engram join. Without the forward thread (the aclgraph regime) the enqueueing
+# thread and the device stay in near lockstep, records complete within the
+# statement's lifetime, and the destroy is harmless — which is why the plain
+# upstream glue never wedges there. CUDA's cudaEventDestroy defers destruction
+# until the record completes; this driver does not, so destruction is gated
+# from our side.
+#
+# Patching ``torch.npu.Event.__del__`` makes destruction safe process-wide in
+# the xlite worker: an event that dies while its record is pending (or whose
+# status cannot be confirmed) is resurrected into a graveyard and released by
+# ``_sweep_deferred_events()`` only after the device reports it complete for
+# ``_EVENT_GRACE_SWEEPS`` consecutive sweeps. The grace window also keeps a
+# destroy from landing inside a graph capture/replay window shortly after an
+# event died (run-9e broke subsequent kernel launches that way). Steady-state
+# retention is a handful of small handles per step; events that never complete
+# (a wedged stream) live to process exit. The graveyard is only touched by
+# finalizers (whichever thread drops the last reference — the forward thread
+# or the main thread) and by the per-step sweep; all operations are single
+# GIL-atomic list mutations.
+#
+# TODO(CANN): aclrtDestroyEvent on a device-pending event corrupts the event
+# state machine instead of deferring destruction like CUDA does. Remove this
+# patch once the driver defers the free or returns an error instead.
+_EVENT_GRAVEYARD: list[list] = []
+_EVENT_GRACE_SWEEPS = 8
+_safe_event_destruction_armed = False
+
+
+def _sweep_deferred_events() -> None:
+    """Release deferred NPU events the device has fully completed.
+
+    Called once per forward step from ``DeepseekV4XliteModel._before_forward``.
+    An entry is ``[event, consecutive_complete_sweeps]`` and is dropped (letting
+    the event finally die) only when the record is complete and the grace
+    window elapsed, so no destroy can land on a pending record or inside a
+    capture window that used the event one step ago.
+    """
+    if not _EVENT_GRAVEYARD:
+        return
+    alive: list[list] = []
+    for entry in _EVENT_GRAVEYARD:
+        try:
+            done = entry[0].query() is True
+        except Exception:  # query may fail late in teardown; keep deferred
+            done = False
+        entry[1] = entry[1] + 1 if done else 0
+        if entry[1] < _EVENT_GRACE_SWEEPS:
+            alive.append(entry)
+        # else: grace elapsed — drop the reference; the event is destroyed now.
+    _EVENT_GRAVEYARD[:] = alive
+
+
+def _safe_event_del(self) -> None:
+    """``torch.npu.Event`` destructor that defers unsafe destroys."""
+    try:
+        done = self.query() is True
+    except Exception:  # unrecorded or teardown-time events: stay deferred
+        done = False
+    if not done:
+        try:
+            _EVENT_GRAVEYARD.append([self, 0])  # resurrect: defer destruction
+        except Exception:
+            pass  # interpreter teardown — nothing left to defer into
+    # done: complete at death — destroy immediately (upstream semantics).
+
+
+def _install_safe_event_destruction() -> None:
+    global _safe_event_destruction_armed
+    if _safe_event_destruction_armed:
+        return
+    _safe_event_destruction_armed = True
+    torch.npu.Event.__del__ = _safe_event_del  # type: ignore[method-assign]
+    logger.info_once("xlite: safe NPU event destruction armed (defer destroy while record device-pending)")
 
 
 _architecture_strategy_map: dict[str, type[XliteModelBase]] = {}
@@ -255,8 +342,15 @@ class XliteModelBase(ABC):
         self.npu_runner = None  # type: ignore[assignment]
         self.npu_runnable = None  # type: ignore[assignment]
 
-    def _before_forward(self, rt: Runtime, num_tokens: int) -> None:  # noqa: B027 (intentional no-op default)
-        """Adapter hook run on the runtime just before ``forward_v2``; default no-op."""
+    def _before_forward(
+        self, rt: Runtime, num_tokens: int
+    ) -> tuple[list[torch.Tensor], torch.Tensor] | None:  # noqa: B027 (intentional no-op default)
+        """Adapter hook run just before ``forward_v2``; default no-op.
+
+        Adapters with per-request device inputs (V4.1 engram gate) override it and
+        return ``(engram_rows, engram_mask)`` for the caller to pass into
+        ``forward_v2``; ``None`` submits the task without those inputs.
+        """
 
     def _build_attn_meta(
         self, attn_metadata: Any, positions: torch.Tensor, num_tokens: int, common: Any,
@@ -2472,7 +2566,8 @@ class DeepseekV41XliteModel(DeepseekV4XliteModel):
       * ratios {0,1,2} only (no ratio==4) — the indexer is role-driven; index-K is
         derived from the shared compressor latent via ``wk`` + ``k_norm``.
       * ratio-1 compressor bypass — bf16 ``wkv``/``norm`` only (no gate/state/ape).
-      * engram layers run an engram gate on the residual (``Runtime.set_engram_inputs``).
+      * engram layers run an engram gate on the residual (per-task ``engram_rows``/
+        ``engram_mask`` inputs on ``forward_v2``).
       * role-driven KV planes — source layers own ``long_kv_cache``/``indexer.k_cache``/
         ``state_cache``; consumers alias them. ``indexer_state`` is always empty.
       * ``hc_collapse`` instead of an hc_head (done in C++).
@@ -2524,6 +2619,13 @@ class DeepseekV41XliteModel(DeepseekV4XliteModel):
             roles.append(r)
         xlite_config.v41_roles = roles
         xlite_config.engram_layer_ids = engram_layers
+        # The engram glue joins producer streams with wait_stream(); under the
+        # forward thread those temporary events can die while their records are
+        # still device-pending, which corrupts the driver's event state machine
+        # (see _install_safe_event_destruction). Armed once, process-wide, only
+        # when engram layers exist.
+        if engram_layers:
+            _install_safe_event_destruction()
         # The indexer (C8) rides the index_source roles, not the ratios; the int8
         # index-K + scale live together in one plane (no separate 6th scale plane).
         xlite_config.index_c8_mask = [r.is_index_source for r in roles]
@@ -2694,28 +2796,65 @@ class DeepseekV41XliteModel(DeepseekV4XliteModel):
 
     # ----- Engram: per-request lookup rows + token mask for the engram gate -----
 
-    def _before_forward(self, rt: Runtime, num_tokens: int) -> None:
-        """Publish this step's engram gate inputs (lookup rows + token mask) to ``rt``.
+    def _before_forward(
+        self, rt: Runtime, num_tokens: int
+    ) -> tuple[list[torch.Tensor], torch.Tensor] | None:
+        """Collect this step's engram gate inputs (lookup rows + token mask).
 
         The V2 path bypasses ``model.forward``, so drive ``model_state.prepare_engram()``
         (the low-level ``prepare_engram(input_ids, positions)`` omits the pre-gathered
-        inputs and would leave the gate disabled). No output — engram off, or inputs
-        never gathered this step (e.g. a keepalive dummy) — disables the gate. Buffers
-        are capacity-sized; slice to this step's tokens.
+        inputs and would leave the gate disabled). Returns the per-engram-layer lookup
+        rows and the int32 token mask for ``forward_v2(..., engram_rows=, engram_mask=)``:
+        the native side owns them with the submitted task and the forward thread stages
+        them into the runtime slot at consumption time, so back-to-back steps cannot
+        overwrite a queued task's inputs (the host-side publish race). ``None`` — engram
+        off, or inputs never gathered this step (e.g. a keepalive dummy) — submits the
+        task without engram inputs. Buffers are capacity-sized; slice to this step's
+        tokens.
         """
         engram_layer_ids = list(self.xlite_config.engram_layer_ids)
+        # Release deferred NPU events (see _install_safe_event_destruction)
+        # once the device has passed their records; runs every step on the
+        # forward thread, and native-segment deaths are swept by the next
+        # decode step in mixed mode.
+        _sweep_deferred_events()
         if not engram_layer_ids:
-            return
+            return None
+        # Cross-rank caller gate (XLITE_FWD_DP_GATE): prepare_engram() below launches this
+        # step's engram collectives (lookup gather / EP A2A) from THIS python thread, while
+        # the model's own collectives run on the fwd thread. The two issuer threads must
+        # interleave identically on every rank or the aiv collectives' exact-generation
+        # rendezvous pairs a gather's flag with a unit's and wedges/corrupts. The C++ side
+        # holds this thread until every rank's fwd thread has returned from the previous
+        # unit's handler (i.e. that unit's collectives are fully enqueued), pinning one
+        # uniform per-communicator launch sequence. No-op unless the gate is on.
+        # The wait spins in PYTHON on the non-blocking C++ probe: the probe binding is
+        # pure C++ (no python C-API) because the fwd-thread glue can reach this path
+        # with a detached thread state, where any GIL release inside the binding
+        # aborts the interpreter (run-9). time.sleep releases the GIL natively, so
+        # the fwd thread can run its python glue between device launches while this
+        # gate waits (a C-API GIL release in the binding held it and froze the fwd
+        # thread mid-handler — the run-8 wedge).
+        while not rt.fwd_gate_caller_probe():
+            time.sleep(5e-4)
         model_state = getattr(self.npu_runner, "model_state", None)
         prepare_engram = getattr(model_state, "prepare_engram", None) if model_state is not None else None
         graph_inputs: dict = prepare_engram() if prepare_engram is not None else {}
+        # Retire marker: this step's engram collectives (torch PGHCCL all-gathers with
+        # their single-flag IPC notify fences on the offload stream) just went into
+        # flight. Recording on the caller stream gives the NEXT step's caller gate a
+        # non-blocking completion probe (no stream sync): it must not arm new fences
+        # while these are unconsumed — two in-flight instances coalesce their fires on
+        # one notify flag and the later fence's waiter starves device-side (the
+        # batch-boundary wedge: the caller had run two steps of fence-ahead).
+        rt.record_caller_retire(torch.npu.current_stream().npu_stream)  # type: ignore[attr-defined]
         lookups: dict = graph_inputs.get("engram_lookups", {})
         token_mask: torch.Tensor = graph_inputs.get("engram_mask")
         if not lookups or token_mask is None:
-            return
-        rt.set_engram_inputs(
-            rows_vec=[lookups[lid][:num_tokens] for lid in engram_layer_ids],
-            mask=token_mask[:num_tokens].to(torch.int32),
+            return None
+        return (
+            [lookups[lid][:num_tokens] for lid in engram_layer_ids],
+            token_mask[:num_tokens].to(torch.int32),
         )
 
     # ----- CXA builder hooks: V4.1 role-driven deltas (no ratio==4 source) -----
@@ -3270,13 +3409,22 @@ class XliteWrapper:
                     num_tokens,
                     self.max_tokens,
                 )
-            # Light prepare: surface entries may be alias objects (steady decode
-            # steps come from XliteLightDeviceMetadata, whose per-group chain
-            # never ran). The native forward of a fallback step consumes the
-            # full metadata — lazily run one full build and replace in place
-            # (rare DP-imbalance path, one-time ~19ms).
-            self._upgrade_light_surface(forward_context.attn_metadata)
-            return self.npu_runnable(input_ids, positions, intermediate_tensors, inputs_embeds, **model_kwargs)
+            # TEMP-REMOVED (light-prepare decommission, phase 1): with the shim
+            # uninstalled every step already runs the full build, so surface
+            # entries never carry alias objects; _upgrade_light_surface would be
+            # a no-op. The method is kept until the decommission is validated.
+            # self._upgrade_light_surface(forward_context.attn_metadata)
+            # Native fallback steps carry EP/TP collectives too, so they must count toward
+            # the cross-rank forward gate (XLITE_FWD_DP_GATE): without this, the two DP
+            # groups' communicator op sequences diverge whenever one group falls back to a
+            # native (over-budget) step while the other runs fwd-thread xlite steps. The C++
+            # side no-ops unless the gate is on; Begin/End also drain the device around the
+            # native forward, matching the fwd-thread-off serialization for this rare path.
+            self.xlite_rt.fwd_gate_begin()
+            try:
+                return self.npu_runnable(input_ids, positions, intermediate_tensors, inputs_embeds, **model_kwargs)
+            finally:
+                self.xlite_rt.fwd_gate_end()
 
         # `input_ids` / `inputs_embeds` length = padded token count = the output rows consumers expect.
         if input_ids is not None:
@@ -3316,8 +3464,10 @@ class XliteWrapper:
             logger.warning_once(
                 "xlite: current stream handle is 0; xlite will fall back to blocking stream synchronization."
             )
-        # Adapter pre-forward hook (e.g. V4.1 publishes its engram gate inputs here).
-        self.adapter_xlite_model._before_forward(self.xlite_rt, num_forward_tokens)
+        # Adapter pre-forward hook (e.g. V4.1 collects its engram gate inputs here);
+        # they ride on the forward task so the forward thread consumes them per task.
+        engram_inputs = self.adapter_xlite_model._before_forward(self.xlite_rt, num_forward_tokens)
+        engram_rows, engram_mask = engram_inputs if engram_inputs is not None else (None, None)
         if inputs_embeds is None or inputs_embeds.size(0) == 0:
             input_ids = cast(torch.Tensor, input_ids)
             self.xlite_model.forward_v2(
@@ -3329,6 +3479,8 @@ class XliteWrapper:
                 output=h,
                 aux_outputs=self.aux_hidden_states,
                 curr_stream=curr_stream,
+                engram_rows=engram_rows,
+                engram_mask=engram_mask,
             )
         else:
             inputs_embeds = inputs_embeds[:num_forward_tokens]
@@ -3349,6 +3501,8 @@ class XliteWrapper:
                 aux_outputs=self.aux_hidden_states,
                 curr_stream=curr_stream,
                 deepstack_input=xlite_deepstack_input_embeds,
+                engram_rows=engram_rows,
+                engram_mask=engram_mask,
             )
             # On main, embed_input_ids clears the previous batch before preparing the next one.
             if (

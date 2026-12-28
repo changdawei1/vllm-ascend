@@ -21,6 +21,8 @@
 from contextlib import AbstractContextManager, contextmanager
 from typing import Any, Callable
 
+import os
+
 import torch
 import torch.nn as nn
 from vllm.logger import logger
@@ -34,6 +36,28 @@ from vllm_ascend.worker.v2.attn_utils import _get_layer_kv_cache_specs
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 from vllm_ascend.xlite.utils import _TensorRepr
 from vllm_ascend.xlite.xlite import XliteWrapper
+
+
+# TEMPORARY diagnostic hook (revert before commit): with XLITE_STACK_SIG=1,
+# SIGUSR1 dumps all-thread python stacks to /tmp/xlite_stacks_<pid>.txt so a
+# livelock can be captured without py-spy (unavailable on this host).
+if os.environ.get("XLITE_STACK_SIG") == "1" and not os.environ.get("_XLITE_STACK_SIG_ARMED"):
+    os.environ["_XLITE_STACK_SIG_ARMED"] = "1"
+
+    def _xlite_dump_stacks(signum, frame):
+        try:
+            import faulthandler
+            import sys as _sys
+
+            with open(f"/tmp/xlite_stacks_{os.getpid()}.txt", "a") as f:
+                f.write(f"\n===== SIGUSR1 at {_sys.stderr} pid={os.getpid()} =====\n")
+                faulthandler.dump_traceback(file=f, all_threads=True)
+        except Exception:
+            pass
+
+    import signal
+
+    signal.signal(signal.SIGUSR1, _xlite_dump_stacks)
 
 
 def _hidden_state_cache_layers(kv_cache_config: KVCacheConfig) -> frozenset[str]:
@@ -431,8 +455,12 @@ class XliteModelRunner(XliteModelRunnerMixin, NPUModelRunner):  # type: ignore[m
         # TODO(xlite): install the shim for V4 too once its attention stack
         # gains a deferring metadata provider (or dsa_v1 gates the wait on
         # executor presence).
-        if (
-            self.model_state.device_metadata is None
-            and self.vllm_config.model_config.architecture == "DeepseekV41ForCausalLM"
-        ):
-            self.model_state.device_metadata = XliteLightDeviceMetadata(self.model_state, runner=self)
+        # TEMP-REMOVED (light-prepare decommission, phase 1): the shim is no
+        # longer installed; ``device_metadata`` stays None so every step takes
+        # the stock full build_attn_metadata. The class below is kept as inert
+        # dead code until the decommission is validated.
+        # if (
+        #     self.model_state.device_metadata is None
+        #     and self.vllm_config.model_config.architecture == "DeepseekV41ForCausalLM"
+        # ):
+        #     self.model_state.device_metadata = XliteLightDeviceMetadata(self.model_state, runner=self)

@@ -24,6 +24,11 @@ from importlib import import_module
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+# TEMPORARY-DIAG (revert after kernel identification): force CANN slog level so
+# every vllm process (EngineCore/Worker) emits DEBUG kernel-launch records.
+if os.environ.get("XLITE_DIAG_DEBUG_LOG") == "1":
+    os.environ["ASCEND_GLOBAL_LOG_LEVEL"] = "0"
+
 import torch
 import vllm.envs as envs_vllm
 from vllm.logger import logger
